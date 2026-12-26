@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "winpilot"
+dynamic = ["version"]
+description = "Windows desktop and isolated browser tools for MCP"
+requires-python = ">=3.12"
+license = "MIT"
+dependencies = ["pywin32>=308", "mcp>=1.12,<2", "httpx>=0.27", "jsonschema>=4", "pillow>=11","anyio>=4","httpcore>=1","certifi","lxml>=5","trafilatura>=2"]
+
+[project.optional-dependencies]
+dev = ["playwright>=1.50","pytest>=8","ruff>=0.11"]
+browser = ["playwright>=1.50"]
+
+[project.scripts]
+winpilot = "winpilot.cli.__main__:main"
+winpilot-doctor = "winpilot.cli.doctor:main"
+
+[tool.setuptools.dynamic]
+version = {attr="winpilot._version.__version__"}
+
+[tool.setuptools.package-data]
+winpilot = ["native/*.cs","contract/*.json","resources/*.js"]
+
+[project.urls]
+Repository = "https://github.com/lshxzhy/winpilot"

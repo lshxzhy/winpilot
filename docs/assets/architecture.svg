@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 520" width="1120" height="520" role="img" aria-label="WinPilot v0.1 Architecture Diagram">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="accentBlue" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="accentEmerald" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="accentAmber" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrowRed" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171"/>
+    </marker>
+  </defs>
+
+  <rect width="1120" height="520" rx="16" fill="url(#bg)"/>
+
+  <!-- Header -->
+  <text x="36" y="44" fill="#f8fafc" font-family="Segoe UI, system-ui, sans-serif" font-size="22" font-weight="700">WinPilot v0.1 — Verifiable Windows MCP Control Plane</text>
+  <text x="36" y="68" fill="#94a3b8" font-family="Segoe UI, system-ui, sans-serif" font-size="13">5-Tool MCP Surface · Idempotent SQLite Ledger · SHA-256 Verified Native Helpers · 0ms Hardware Stop</text>
+
+  <!-- Layer 1: MCP Clients -->
+  <rect x="36" y="102" width="210" height="296" rx="12" fill="#1e293b" stroke="#334155" stroke-width="1.5"/>
+  <rect x="36" y="102" width="210" height="34" rx="12" fill="#0f172a"/>
+  <text x="52" y="124" fill="#38bdf8" font-family="Segoe UI, system-ui, sans-serif" font-size="13" font-weight="700">MCP HOSTS (STDIO)</text>
+
+  <rect x="54" y="152" width="174" height="44" rx="8" fill="#0f172a" stroke="#334155"/>
+  <text x="141" y="179" text-anchor="middle" fill="#e2e8f0" font-family="Segoe UI, system-ui, sans-serif" font-size="13" font-weight="600">Claude Desktop</text>
+
+  <rect x="54" y="210" width="174" height="44" rx="8" fill="#0f172a" stroke="#334155"/>
+  <text x="141" y="237" text-anchor="middle" fill="#e2e8f0" font-family="Segoe UI, system-ui, sans-serif" font-size="13" font-weight="600">Cursor / IDE Agents</text>
+
+  <rect x="54" y="268" width="174" height="44" rx="8" fill="#0f172a" stroke="#334155"/>
+  <text x="141" y="295" text-anchor="middle" fill="#e2e8f0" font-family="Segoe UI, system-ui, sans-serif" font-size="13" font-weight="600">Custom MCP Clients</text>
+
+  <text x="54" y="346" fill="#94a3b8" font-family="Consolas, monospace" font-size="11">winpilot --mcp</text>
+  <text x="54" y="366" fill="#64748b" font-family="Segoe UI, system-ui, sans-serif" font-size="11">JSON-RPC over stdio</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="246" y1="248" x2="294" y2="248" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrowBlue)"/>
+
+  <!-- Layer 2: MCP Server + Core Daemon -->
+  <rect x="298" y="102" width="330" height="296" rx="12" fill="#1e293b" stroke="#38bdf8" stroke-width="1.5"/>
+  <rect x="298" y="102" width="330" height="34" rx="12" fill="#0f172a"/>
+  <text x="314" y="124" fill="#38bdf8" font-family="Segoe UI, system-ui, sans-serif" font-size="13" font-weight="700">WINPILOT CORE DAEMON (PYTHON 3.12+)</text>
+
+  <!-- 5 MCP tools pill row -->
+  <text x="314" y="158" fill="#94a3b8" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="600">5 MCP TOOLS</text>
+  <rect x="314" y="166" width="58" height="26" rx="6" fill="#1d4ed8"/>
+  <text x="343" y="183" text-anchor="middle" fill="#fff" font-family="Consolas, monospace" font-size="11">session</text>
+  <rect x="378" y="166" width="60" height="26" rx="6" fill="#1d4ed8"/>
+  <text x="408" y="183" text-anchor="middle" fill="#fff" font-family="Consolas, monospace" font-size="11">observe</text>
+  <rect x="444" y="166" width="60" height="26" rx="6" fill="#1d4ed8"/>
+  <text x="474" y="183" text-anchor="middle" fill="#fff" font-family="Consolas, monospace" font-size="11">extract</text>
+  <rect x="510" y="166" width="44" height="26" rx="6" fill="#047857"/>
+  <text x="532" y="183" text-anchor="middle" fill="#fff" font-family="Consolas, monospace" font-size="11">act</text>
+  <rect x="560" y="166" width="52" height="26" rx="6" fill="#b91c1c"/>
+  <text x="586" y="183" text-anchor="middle" fill="#fff" font-family="Consolas, monospace" font-size="11">stop</text>
+
+  <!-- Core internals -->
+  <rect x="314" y="208" width="298" height="52" rx="8" fill="#0f172a" stroke="#334155"/>
+  <text x="328" y="229" fill="#f8fafc" font-family="Segoe UI, system-ui, sans-serif" font-size="12.5" font-weight="600">Strict Schema &amp; State Preconditions</text>
+  <text x="328" y="248" fill="#94a3b8" font-family="Segoe UI, system-ui, sans-serif" font-size="11">Requires rev + expect token · allow_commit gate</text>
+
+  <rect x="314" y="270" width="298" height="52" rx="8" fill="#0f172a" stroke="#334155"/>
+  <text x="328" y="291" fill="#34d399" font-family="Segoe UI, system-ui, sans-serif" font-size="12.5" font-weight="600">Idempotent op_id Ledger &amp; Reconcile</text>
+  <text x="328" y="310" fill="#94a3b8" font-family="Segoe UI, system-ui, sans-serif" font-size="11">Tracks in-flight / committed ops · prevents double-submit</text>
+
+  <rect x="314" y="332" width="298" height="52" rx="8" fill="#0f172a" stroke="#334155"/>
+  <text x="328" y="353" fill="#fbbf24" font-family="Segoe UI, system-ui, sans-serif" font-size="12.5" font-weight="600">SHA-256 Binary Verification Bridge</text>
+  <text x="328" y="372" fill="#94a3b8" font-family="Segoe UI, system-ui, sans-serif" font-size="11">Verifies MANIFEST.json before every native dispatch</text>
+
+  <!-- Arrows 2 -> 3 -->
+  <line x1="628" y1="184" x2="680" y2="184" stroke="#64748b" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="628" y1="280" x2="680" y2="280" stroke="#64748b" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="628" y1="364" x2="680" y2="364" stroke="#64748b" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Layer 3: Native Helpers & Ephemeral Browser -->
+  <rect x="684" y="102" width="400" height="196" rx="12" fill="#1e293b" stroke="#34d399" stroke-width="1.5"/>
+  <rect x="684" y="102" width="400" height="34" rx="12" fill="#0f172a"/>
+  <text x="700" y="124" fill="#34d399" font-family="Segoe UI, system-ui, sans-serif" font-size="13" font-weight="700">NATIVE WINDOWS x64 HELPERS (csc.exe, NO VS)</text>
+
+  <rect x="700" y="148" width="180" height="62" rx="8" fill="#0f172a" stroke="#334155"/>
+  <text x="712" y="169" fill="#f8fafc" font-family="Consolas, monospace" font-size="12" font-weight="700">WinPilotObserve.exe</text>
+  <text x="712" y="187" fill="#94a3b8" font-family="Segoe UI, system-ui, sans-serif" font-size="11">WGC capture + UIA tree</text>
+  <text x="712" y="201" fill="#94a3b8" font-family="Segoe UI, system-ui, sans-serif" font-size="11">Password field masking</text>
+
+  <rect x="890" y="148" width="180" height="62" rx="8" fill="#0f172a" stroke="#334155"/>
+  <text x="902" y="169" fill="#f8fafc" font-family="Consolas, monospace" font-size="12" font-weight="700">WinPilotInput.exe</text>
+  <text x="902" y="187" fill="#94a3b8" font-family="Segoe UI, system-ui, sans-serif" font-size="11">HWND-bound input/UIA</text>
+  <text x="902" y="201" fill="#94a3b8" font-family="Segoe UI, system-ui, sans-serif" font-size="11">Wrong-window rejection</text>
+
+  <rect x="700" y="222" width="370" height="62" rx="8" fill="#450a0a" stroke="#f87171" stroke-width="1.2"/>
+  <text x="714" y="244" fill="#fca5a5" font-family="Consolas, monospace" font-size="12.5" font-weight="700">WinPilotWatchdog.exe — 0ms Local Hardware Interlock</text>
+  <text x="714" y="264" fill="#fecaca" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5">Physical double-Esc emergency stop · Human mouse/keyboard auto-yield · Shared-memory lease revoke</text>
+
+  <!-- Ephemeral Browser -->
+  <rect x="684" y="314" width="400" height="84" rx="12" fill="#1e293b" stroke="#fbbf24" stroke-width="1.5"/>
+  <rect x="684" y="314" width="400" height="32" rx="12" fill="#0f172a"/>
+  <text x="700" y="335" fill="#fbbf24" font-family="Segoe UI, system-ui, sans-serif" font-size="13" font-weight="700">ISOLATED EPHEMERAL WORK BROWSER</text>
+  <text x="700" y="362" fill="#e2e8f0" font-family="Segoe UI, system-ui, sans-serif" font-size="12">Clean temp profile (work + ephemeral) — never touches personal profiles</text>
+  <text x="700" y="382" fill="#94a3b8" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5">Structured DOM/table extraction · Loopback HTTP readback verification</text>
+
+  <!-- Bottom Guarantee Bar -->
+  <rect x="36" y="422" width="1048" height="68" rx="10" fill="#0f172a" stroke="#1e293b"/>
+  <text x="56" y="448" fill="#38bdf8" font-family="Segoe UI, system-ui, sans-serif" font-size="12.5" font-weight="700">SECURITY &amp; VERIFICATION GUARANTEES</text>
+  <text x="56" y="472" fill="#cbd5e1" font-family="Segoe UI, system-ui, sans-serif" font-size="12">Zero prebuilt EXEs in repo  ·  Zero Visual Studio install  ·  WINPILOT_DATA_DIR isolated state  ·  Honest business_result="unknown" on generic web clicks</text>
+</svg>

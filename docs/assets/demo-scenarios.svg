@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 420" width="1120" height="420" role="img" aria-label="WinPilot CardDesk Demo Verification Scenarios">
+  <defs>
+    <linearGradient id="bg2" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1120" height="420" rx="16" fill="url(#bg2)"/>
+
+  <text x="36" y="44" fill="#f8fafc" font-family="Segoe UI, system-ui, sans-serif" font-size="22" font-weight="700">Why "Click &amp; Hope" Fails — 3 Reproducible CardDesk Scenarios</text>
+  <text x="36" y="68" fill="#94a3b8" font-family="Segoe UI, system-ui, sans-serif" font-size="13">Reproduce locally with zero API keys: python examples/card_desk_demo/run_demo.py --self-test</text>
+
+  <!-- Card 1: fake-success -->
+  <rect x="36" y="96" width="332" height="290" rx="12" fill="#1e293b" stroke="#f59e0b" stroke-width="1.5"/>
+  <rect x="36" y="96" width="332" height="40" rx="12" fill="#0f172a"/>
+  <text x="54" y="121" fill="#fbbf24" font-family="Consolas, monospace" font-size="14" font-weight="700">1. fake-success</text>
+
+  <text x="54" y="160" fill="#94a3b8" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="700">WHAT HAPPENS</text>
+  <text x="54" y="180" fill="#e2e8f0" font-family="Segoe UI, system-ui, sans-serif" font-size="12.5">UI shows green "Saved!" toast (HTTP 200),</text>
+  <text x="54" y="198" fill="#e2e8f0" font-family="Segoe UI, system-ui, sans-serif" font-size="12.5">but backend silently drops the write.</text>
+
+  <rect x="54" y="218" width="296" height="58" rx="8" fill="#451a03" stroke="#92400e"/>
+  <text x="66" y="238" fill="#fcd34d" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="700">Naive Screenshot Agent</text>
+  <text x="66" y="258" fill="#fde68a" font-family="Segoe UI, system-ui, sans-serif" font-size="12">Sees "Saved!" banner → Reports false success</text>
+
+  <rect x="54" y="288" width="296" height="80" rx="8" fill="#064e3b" stroke="#10b981"/>
+  <text x="66" y="309" fill="#6ee7b7" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="700">WinPilot Verification</text>
+  <text x="66" y="329" fill="#d1fae5" font-family="Segoe UI, system-ui, sans-serif" font-size="12">Reads back /records via ephemeral browser.</text>
+  <text x="66" y="348" fill="#a7f3d0" font-family="Consolas, monospace" font-size="11.5">persisted_count == 0 → Fake success caught</text>
+
+  <!-- Card 2: disconnect-after-save -->
+  <rect x="394" y="96" width="332" height="290" rx="12" fill="#1e293b" stroke="#38bdf8" stroke-width="1.5"/>
+  <rect x="394" y="96" width="332" height="40" rx="12" fill="#0f172a"/>
+  <text x="412" y="121" fill="#38bdf8" font-family="Consolas, monospace" font-size="14" font-weight="700">2. disconnect-after-save</text>
+
+  <text x="412" y="160" fill="#94a3b8" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="700">WHAT HAPPENS</text>
+  <text x="412" y="180" fill="#e2e8f0" font-family="Segoe UI, system-ui, sans-serif" font-size="12.5">Backend commits 1 record, then drops TCP</text>
+  <text x="412" y="198" fill="#e2e8f0" font-family="Segoe UI, system-ui, sans-serif" font-size="12.5">socket before the client gets a reply.</text>
+
+  <rect x="412" y="218" width="296" height="58" rx="8" fill="#450a0a" stroke="#991b1b"/>
+  <text x="424" y="238" fill="#fca5a5" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="700">Naive Retry Loop</text>
+  <text x="424" y="258" fill="#fecaca" font-family="Segoe UI, system-ui, sans-serif" font-size="12">Clicks Save again → Duplicate record created</text>
+
+  <rect x="412" y="288" width="296" height="80" rx="8" fill="#064e3b" stroke="#10b981"/>
+  <text x="424" y="309" fill="#6ee7b7" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="700">WinPilot Ledger + op_id</text>
+  <text x="424" y="329" fill="#d1fae5" font-family="Segoe UI, system-ui, sans-serif" font-size="12">Reconciles original op_id &amp; reads /records.</text>
+  <text x="424" y="348" fill="#a7f3d0" font-family="Consolas, monospace" font-size="11.5">persisted_count == 1 · deduplicated=true</text>
+
+  <!-- Card 3: wrong-window -->
+  <rect x="752" y="96" width="332" height="290" rx="12" fill="#1e293b" stroke="#a855f7" stroke-width="1.5"/>
+  <rect x="752" y="96" width="332" height="40" rx="12" fill="#0f172a"/>
+  <text x="770" y="121" fill="#c084fc" font-family="Consolas, monospace" font-size="14" font-weight="700">3. wrong-window</text>
+
+  <text x="770" y="160" fill="#94a3b8" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="700">WHAT HAPPENS</text>
+  <text x="770" y="180" fill="#e2e8f0" font-family="Segoe UI, system-ui, sans-serif" font-size="12.5">A distractor window steals focus right</text>
+  <text x="770" y="198" fill="#e2e8f0" font-family="Segoe UI, system-ui, sans-serif" font-size="12.5">before the agent sends keystrokes/clicks.</text>
+
+  <rect x="770" y="218" width="296" height="58" rx="8" fill="#450a0a" stroke="#991b1b"/>
+  <text x="782" y="238" fill="#fca5a5" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="700">Blind Coordinate Clicker</text>
+  <text x="782" y="258" fill="#fecaca" font-family="Segoe UI, system-ui, sans-serif" font-size="12">Types into distractor / clicks wrong button</text>
+
+  <rect x="770" y="288" width="296" height="80" rx="8" fill="#064e3b" stroke="#10b981"/>
+  <text x="782" y="309" fill="#6ee7b7" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="700">WinPilot HWND + Rev Guard</text>
+  <text x="782" y="329" fill="#d1fae5" font-family="Segoe UI, system-ui, sans-serif" font-size="12">Verifies bound HWND + observe rev token.</text>
+  <text x="782" y="348" fill="#a7f3d0" font-family="Consolas, monospace" font-size="11.5">Mismatch detected → Zero misclicks</text>
+</svg>

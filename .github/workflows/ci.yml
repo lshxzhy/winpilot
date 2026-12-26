@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-verify:
+    name: Windows x64 Build & Verification
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure isolated runtime data directory
+        shell: pwsh
+        run: |
+          $dataDir = Join-Path $env:RUNNER_TEMP "winpilot-ci-data"
+          Add-Content -Path $env:GITHUB_ENV -Value "WINPILOT_DATA_DIR=$dataDir"
+          Write-Host "WINPILOT_DATA_DIR=$dataDir"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify built-in .NET Framework 4.x csc.exe
+        shell: pwsh
+        run: |
+          $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          if (-not (Test-Path -LiteralPath $csc)) {
+            throw "Expected .NET Framework 4.x x64 csc.exe at $csc"
+          }
+          Write-Host "Found csc.exe: $csc"
+
+      - name: Build native helpers from C# source
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_native.ps1
+
+      - name: Install package with dev dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          pip check
+
+      - name: Verify SHA-256 tamper rejection
+        shell: python
+        run: |
+          from pathlib import Path
+          import shutil
+          import winpilot.native.bridge as bridge
+
+          manifest = bridge.verify()
+          assert manifest["protocol"] == 2, manifest
+
+          target = Path(bridge.HERE) / "WinPilotObserve.exe"
+          backup = Path(bridge.HERE) / "WinPilotObserve.exe.ci_bak"
+          shutil.copy2(target, backup)
+          try:
+              with target.open("ab") as f:
+                  f.write(b"\x00")
+              try:
+                  bridge.verify()
+                  raise SystemExit("Tampered native binary was NOT rejected!")
+              except ValueError as exc:
+                  assert "HASH_MISMATCH" in str(exc), f"Unexpected error: {exc}"
+                  print(f"Tamper rejection verified: {exc}")
+          finally:
+              shutil.move(str(backup), str(target))
+
+          bridge.verify()
+          print("Clean SHA-256 verification passed.")
+
+      - name: Run unit tests (headless-safe)
+        shell: pwsh
+        run: |
+          pytest -q
+
+      - name: Run CardDesk Zero-API-Key demo self-test
+        shell: pwsh
+        run: |
+          python examples/card_desk_demo/run_demo.py --self-test

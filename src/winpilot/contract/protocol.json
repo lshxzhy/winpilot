@@ -1,0 +1,188 @@
+{
+  "v": 1,
+  "methods": [
+    "session",
+    "observe",
+    "extract",
+    "act",
+    "stop"
+  ],
+  "status": [
+    "done",
+    "needs_user_action",
+    "unknown",
+    "cancelled"
+  ],
+  "session": {
+    "ops": [
+      "probe",
+      "open",
+      "status",
+      "reconcile",
+      "close"
+    ],
+    "web_surface": {
+      "choices": [
+        "work"
+      ],
+      "default": "work",
+      "isolation": "ephemeral",
+      "visible": true,
+      "required": [
+        "url"
+      ]
+    }
+  },
+  "frame": {
+    "prefix": "uint32 little-endian, payload bytes only",
+    "encoding": "UTF-8 JSON object, no BOM, unique keys, no NaN/Infinity",
+    "min_bytes": 1,
+    "max_bytes": 1048576,
+    "preview": {
+      "max_bytes": 650000,
+      "max_dim": 960,
+      "encoding": "Exactly one of png_base64 or jpeg_base64 (quality 82 then 65 on overflow). Same bitmap, preview=[round(width*capture_scale),round(height*capture_scale)] using crop dimensions if present, ties to even, minimum 1. Hash covers unscaled BGRA."
+    },
+    "request": {
+      "v": 1,
+      "rid": "request-1",
+      "sid": "session-1",
+      "op_id": "",
+      "rev": 1,
+      "epoch": 1,
+      "seq": 1,
+      "deadline_ms": 123456789,
+      "method": "observe",
+      "params": {}
+    },
+    "reply": {
+      "v": 1,
+      "rid": "request-1",
+      "status": "done",
+      "code": "OK",
+      "data": {}
+    },
+    "rules": [
+      "rid unique; sid and op_id strings, empty if not applicable. rev=target generation. epoch=permit generation.",
+      "seq positive increasing per connection; deadline_ms absolute GetTickCount64, not wall time. Reject expired, replayed, stale generation, wrong type/version/target or malformed frames.",
+      "One request/reply per local login-SID-only byte-mode pipe instance. Client seq=1 and epoch=0; only the coordinator issues nonzero input generations. Stop uses a separate .stop endpoint. Reject remote clients. No resume or unlock.",
+      "Legacy native v1 child uses inherited binary stdin/stdout, same framing. Diagnostics only on stderr. EOF revokes permits. A write without verified receipt is unknown."
+    ]
+  },
+  "native": {
+    "abi": "native.bridge.NativeBridge",
+    "protocol": 1,
+    "transport": "Private inherited binary stdio, same length prefix and UTF-8 encoding, NOT the public envelope. Bridge owns process handles; no public native opcode or raw IPC forwarding.",
+    "request_bytes": [
+      2,
+      65536
+    ],
+    "reply_bytes": [
+      2,
+      1048576
+    ],
+    "coordinator": "Verify signed-off MANIFEST via bridge.verify(). Keep rid, sid, op_id, rev, business lock, lease and effective deadline in coordinator. One NativeBridge per logon; pass only trusted bound targets to workers. One request per Observe/Input child. Watchdog may receive a later stop.",
+    "methods": {
+      "bind": {
+        "args": [
+          "hwnd"
+        ],
+        "worker": "Observe",
+        "request": {
+          "v": 1,
+          "mode": "bind",
+          "hwnd": 123
+        }
+      },
+      "observe": {
+        "args": [
+          "target",
+          "mode",
+          "max_depth",
+          "region",
+          "since"
+        ],
+        "worker": "Observe",
+        "modes": [
+          "uia",
+          "frame"
+        ],
+        "request_fields": [
+          "v",
+          "mode",
+          "target",
+          "max_depth",
+          "region",
+          "since"
+        ]
+      },
+      "type_text": {
+        "args": [
+          "target",
+          "text",
+          "timeout_ms"
+        ],
+        "trusted_synthetic_editor_only": true,
+        "timeout_ms": [
+          1,
+          30000
+        ],
+        "max_utf16_units": 2048,
+        "watchdog_setup": [
+          "v",
+          "nonce",
+          "epoch",
+          "parent",
+          "target",
+          "deadline_ms",
+          "pulse"
+        ],
+        "input_extra": [
+          "watchdog",
+          "text"
+        ],
+        "pulse": false
+      },
+      "stop": {
+        "args": [],
+        "worker": "Watchdog",
+        "request": {
+          "v": 1,
+          "method": "stop"
+        }
+      }
+    },
+    "reply": "Observe and bind return ok plus target or observation, or code on failure. Watchdog ready pid must match child. Neither ok nor signalled proves effect/release: check state, t1, release_error and independent readback. Lost receipt or effect=possibly_written stays unknown. No credential fields and no remote rearm."
+  },
+  "native_v2": {
+    "version": "2.0.0",
+    "transport": "Manifest-checked Observe CLI; Input one UTF-8 JSON line on private stdin; Watchdog --confirm-cred supplies a one-use token only. Never forward a raw worker receipt.",
+    "binding": [
+      "hwnd",
+      "pid",
+      "start_ticks"
+    ],
+    "stop": "Local\\winpilot-mcp.Stop.<SessionId>.<LogonSid>; SetEvent alone is not a release ACK"
+  },
+  "public_reply_required": [
+    "v",
+    "rid",
+    "sid",
+    "op_id",
+    "status",
+    "code",
+    "last_verified",
+    "effect",
+    "data"
+  ],
+  "effect": [
+    "none",
+    "possibly_written",
+    "confirmed",
+    "dispatched"
+  ],
+  "version": "1.0.0",
+  "freshness": {
+    "max_age_ms": 30000
+  }
+}
