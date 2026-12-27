@@ -2,9 +2,9 @@
 
 # WinPilot
 
-**真的保存成功了吗？验证结果本身，而不是轻信弹窗。**
+**用 5 个 MCP 工具丝滑操控任意 Windows 桌面软件与网页 —— 告别满屏截图烧干 Token。**
 
-面向 Windows AI Agent 的安全、可验证 MCP 电脑操作层 —— 融合 WGC + UI Automation 观测、0ms 本地硬件急停、真人键鼠自动让行、密码框脱敏、`op_id` 幂等账本与隔离临时浏览器回读。
+一个轻量、省 Token、开箱即用的 Windows 桌面 + 浏览器统一 MCP 控制层：支持原生 Windows 应用（Win32 / WinForms / WPF / Electron / Qt）与网页结构化读取。通过过滤后的 UIA 控件树、紧凑 DOM/表格 JSON 以及多区域精准裁剪 + `region_delta`，让 AI Agent 用极少上下文跑完真实复杂流程。
 
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square&logo=windows)](https://github.com/lshxzhy/winpilot)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.12-3776AB?style=flat-square&logo=python&logoColor=white)](https://github.com/lshxzhy/winpilot)
@@ -12,51 +12,114 @@
 [![Zero VS Build](https://img.shields.io/badge/native%20build-csc.exe%20(Zero%20VS)-F59E0B?style=flat-square)](docs/native-build.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
-[English](README.md) · **简体中文** · [架构说明](docs/architecture.md) · [MCP 工具参考](docs/mcp-tools.md) · [原生构建与校验](docs/native-build.md) · [安全模型](SECURITY.md)
+[English](README.md) · **简体中文** · [MCP 工具文档](docs/mcp-tools.md) · [架构说明](docs/architecture.md) · [原生构建](docs/native-build.md) · [安全模型](SECURITY.md)
 
 </div>
 
 ---
 
-## 为什么做 WinPilot？
+## 为什么选择 WinPilot？
 
-传统的电脑操作 Agent 多半是**“全屏截图 + 猜坐标盲点”**：截张图、点下去、看到绿色 `"Saved!"` 提示就以为大功告成。但在真实办公场景里，只要遇到假成功提示、提交后断网、或者弹窗抢焦点，盲点方案就会悄悄丢数据、重复提交表单，甚至把内容打进错误的窗口。
+传统的内置电脑操作工具或纯截图自动化方案，往往每点一下就截一张几 MB 的 1080p/4K 全屏 PNG 塞进模型上下文，填一张表单动辄来回 5–10 轮，额度烧得极快；而纯浏览器 MCP 又往往挂着 30–50 个臃肿工具定义，且根本碰不到 Windows 原生软件。
 
-WinPilot 把 Windows 操作设计成**可验证的状态机**，而不是盲目的宏录制器：
+WinPilot 从底层围绕**结构化优先读取、批量单轮执行、原生快速抓取**设计，让你用更少 Token、更少轮次把 Windows 桌面与网页任务稳稳办成：
 
-| 能力维度 | 传统“截图 + 盲点”方案 | WinPilot v0.1 |
-| :--- | :--- | :--- |
-| **本地急停** | 软件轮询或终端 `Ctrl+C`（容易被排队输入拖慢） | **0ms 原生硬件急停**（`WinPilotWatchdog.exe` 监听物理双击 `Esc`，通过共享内存版本位瞬间撤销在途授权） |
-| **真人接管** | 和用户抢鼠标、抢焦点 | **真人键鼠自动让行** —— 检测到物理鼠标或键盘输入立即暂停自动化 |
-| **密码防泄露** | 原图截图或 UI 树导出容易暴露敏感口令 | **原生层密码框脱敏**，观测阶段屏蔽敏感字段 |
-| **防重复提交** | 超时后盲目重试导致重复落盘 | **`op_id` 幂等账本** + 重试前 `reconcile` 核对 + 显式 `allow_commit` 写入闸门 |
-| **窗口防误点** | 弹窗抢焦点后直接误点或误输 | **严格 HWND 句柄绑定** + `rev` 与 `expect` 前置状态令牌校验 |
-| **供应链与构建** | 分发黑盒预编译 EXE，或要求安装数 GB Visual Studio | **仓库零预编译 EXE** —— 用 Windows 自带 `.NET 4.x csc.exe` 一键源码编译 3 个原生助手，每次调用前严格校验 **`MANIFEST.json` SHA-256** |
-| **浏览器隔离** | 附着或污染日常个人浏览器配置 | **默认隔离临时浏览器**（`work` + `ephemeral`），绝不碰个人浏览器配置与 Cookie |
+- **比纯截图电脑操作工具省得多** —— 不用每步发整屏大图，桌面用 `observe(mode="uia", uia_view="find", uia_filter=...)` 只抓你关心的按钮和输入框，网页用 `extract(compact=True)` 直接拿紧凑表格、可交互元素或正文 JSON（通常仅几 KB）。
+- **极简 5 工具面，几乎零 Schema 负担** —— 只有 `session`、`observe`、`extract`、`act`、`stop` 五个正交原语，不占每轮系统提示词体积，模型也不再猜错该调哪个工具。
+- **桌面原生应用 + 网页一套打通** —— 同一个 MCP 服务既能通过 UI Automation 与 WGC 操控 Win32、WinForms、WPF、Electron、Qt 桌面软件，也能无缝切到隔离网页做结构化抽取与填表。
+- **多步编辑一次下发（`sequence`）** —— 填多个表单项、选下拉框、滚动页面合并进 **1 次 `act` 调用**，告别每输入一格就多烧一轮大模型推理。
+- **精准多区域截帧 + 自动 `region_delta`** —— 遇到图表、画布或复杂自定义界面确实需要看画面时，只需裁剪 1–8 个关注区域；配合 `verify_after="frame"` 直接在操作回执里返回 `region_delta.changed_indices`，零额外抓帧就能精准知道哪一块真变了。
+- **30 秒装完，零 Visual Studio** —— 直接调用 Windows 自带 `.NET Framework 4.x` `csc.exe`，约 3 秒从纯 C# 源码编出 3 个轻量原生助手，无需装十几个 GB 的开发套件，也不分发来路不明的预编译 `.exe`。
+
+| 维度 | 纯截图类电脑操作工具（通用 / 内置 CUA） | 纯浏览器多工具 MCP（30+ 工具） | WinPilot v0.1 |
+| :--- | :--- | :--- | :--- |
+| **每轮工具 Schema 开销** | 视觉/坐标动作 | 每轮注入 30–50 个工具定义 | **仅 5 个工具**（`session`/`observe`/`extract`/`act`/`stop`） |
+| **主要观测负载** | 每步整屏高分辨率截图 | 冗长全量 DOM / 无障碍树 | **过滤 UIA JSON、紧凑表格/DOM JSON 或 1–8 个精准裁剪区** |
+| **覆盖范围** | 仅靠视觉看桌面 | 仅限浏览器 | **Windows 原生应用（UIA + WGC）+ 隔离网页一套搞定** |
+| **表单填写 / 局部编辑** | 1 步 = 1 轮模型调用 | 1 步 = 1 轮模型调用 | **`sequence` 批处理 = 多步操作 1 轮搞定** |
+| **动作后变化判断** | 重截全屏再让模型重读 | 手动再次查询 | **内置 `verify_after="frame"` + `region_delta.changed_indices`** |
+| **界面偏移 / 过期恢复** | 坐标漂移盲点 | 泛化选择器报错 | **封闭枚举精确报错**（一眼定位失配字段，1 轮恢复） |
+| **安装与构建门槛** | 云端沙箱或重型运行时 | 仅浏览器驱动 | **Windows 自带 `csc.exe`**（约 3 秒构建，零 Visual Studio） |
 
 ---
 
-## 系统架构
+## 核心好用功能一览
 
-<p align="center">
-  <img src="docs/assets/architecture.svg" alt="WinPilot v0.1 架构图" width="100%" />
-</p>
+### 1. 过滤式 UIA 读取（免全屏截图，直达目标控件）
 
-```mermaid
-flowchart LR
-    Client["MCP 宿主客户端\n(Claude Desktop / Cursor / CLI)"] -->|stdio JSON-RPC\n5 个工具| Server["WinPilot MCP 服务\n与核心守护进程"]
-    Server --> Ledger["op_id SQLite 账本\n与状态校验"]
-    Server -->|SHA-256 校验\n分帧 IPC| Observe["WinPilotObserve.exe\nWGC + UIA + 密码框脱敏"]
-    Server -->|SHA-256 校验\n分帧 IPC| Input["WinPilotInput.exe\nHWND 绑定输入与 UIA"]
-    Server -->|共享内存租约| Watchdog["WinPilotWatchdog.exe\n0ms 双击 Esc 急停与真人让行"]
-    Server -->|干净临时配置| Browser["隔离临时工作浏览器\nDOM / 表格回读核验"]
+只筛选当前需要的控件类型、名称或数量，直接拿句柄操作，不用猜像素坐标：
+
+```json
+{
+  "sid": "s_win_01",
+  "mode": "uia",
+  "uia_view": "find",
+  "uia_filter": {
+    "roles": ["Edit", "Button"],
+    "limit": 12
+  }
+}
 ```
+
+### 2. 多步局部编辑合并为 1 轮（`sequence`）
+
+把连续填表和滚动合成 **1 次 MCP 调用**，大幅减少模型往返轮次和 Token 消耗：
+
+```json
+{
+  "sid": "s_web_01",
+  "op_id": "op_form_01",
+  "rev": 3,
+  "expect": "res_72f10a",
+  "steps": ["sequence"],
+  "sequence": [
+    {"op": "fill_ref", "ref": "@e3", "text": "Quarterly Report"},
+    {"op": "fill_ref", "ref": "@e4", "text": "Finance"},
+    {"op": "scroll", "direction": "down", "pixels": 300}
+  ]
+}
+```
+
+### 3. 紧凑网页结构化抽取（`extract`）
+
+直接抽取干净的表格、可点击元素、正文或增量变化（支持 `dom_interactive`、`table`、`article`、`records`、`ax_diff`、`tabs`、`downloads`、`screenshot`）：
+
+```json
+{
+  "sid": "s_web_01",
+  "mode": "table",
+  "compact": true
+}
+```
+
+### 4. 多区域精准截帧 + `region_delta` 变化定位
+
+遇到图表或自定义渲染界面，只抓最多 8 个关键小区域，不截整块屏幕：
+
+```json
+{
+  "sid": "s_win_01",
+  "mode": "frame",
+  "regions": [[0, 0, 600, 400], [600, 0, 400, 400]]
+}
+```
+
+动作携带 `verify_after="frame"` 时，内部自动比对前后区域哈希（零额外截屏），直接告诉你哪一块变了：
+
+```json
+"region_delta": {
+  "base_frame_id": 7,
+  "changed_indices": [1]
+}
+```
+
+*（例如右边区域 `1` 的计时器在跳动，不会被误判成左边区域 `0` 的列表已翻页。）*
 
 ---
 
 ## 30 秒快速上手
 
-**环境要求：** Windows 10/11 x64，Python 3.12+。无需安装 Visual Studio 或 C++ 构建工具 —— WinPilot 直接调用 Windows 自带的 `.NET Framework 4.x` `csc.exe` 从纯 C# 源码编译 3 个原生助手。
+**环境要求：** Windows 10/11 x64，Python 3.12+。无需安装 Visual Studio。
 
 ```powershell
 git clone https://github.com/lshxzhy/winpilot.git
@@ -66,10 +129,10 @@ python scripts/quickstart.py
 .\.venv\Scripts\winpilot-doctor.exe
 ```
 
-`quickstart.py` 会依次完成：
-1. 在当前 Python 3.12+ 环境中安装 `winpilot`。
-2. 调用 `%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe` 编译 `WinPilotObserve.exe`、`WinPilotInput.exe`、`WinPilotWatchdog.exe`，并生成 `MANIFEST.json` 的 SHA-256 清单。
-3. 运行只读自检工具 `winpilot-doctor`，校验二进制哈希、运行环境与隔离数据目录（`WINPILOT_DATA_DIR`，默认 `%LOCALAPPDATA%\winpilot-mcp\v1`）。
+`quickstart.py` 会自动完成：
+1. 创建本地 `.venv` 并安装 `winpilot`（含浏览器依赖）。
+2. 调用 Windows 自带 `.NET Framework 4.x` `csc.exe` 编译 `WinPilotObserve.exe`、`WinPilotInput.exe`、`WinPilotWatchdog.exe` 并生成 `MANIFEST.json`。
+3. 运行 `winpilot-doctor` 核验运行环境、原生助手与数据目录就绪。
 
 ---
 
@@ -78,6 +141,22 @@ python scripts/quickstart.py
 WinPilot 通过 `winpilot --mcp`（或 `python -m winpilot --mcp`）提供标准 `stdio` MCP 服务。
 
 <details open>
+<summary><strong>Codex / 通用 Stdio MCP 客户端</strong></summary>
+
+```json
+{
+  "mcpServers": {
+    "winpilot": {
+      "command": "winpilot",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+</details>
+
+<details>
 <summary><strong>Claude Desktop</strong>（<code>%APPDATA%\Claude\claude_desktop_config.json</code>）</summary>
 
 ```json
@@ -111,37 +190,19 @@ WinPilot 通过 `winpilot --mcp`（或 `python -m winpilot --mcp`）提供标准
 
 </details>
 
-<details>
-<summary><strong>通用 Stdio MCP 客户端 / CLI Agent</strong></summary>
-
-```json
-{
-  "mcpServers": {
-    "winpilot": {
-      "command": "winpilot",
-      "args": ["--mcp"]
-    }
-  }
-}
-```
-
-</details>
-
 ---
 
 ## 5 个 MCP 工具速查
 
-WinPilot 刻意将 MCP 工具面收敛为 5 个正交原语，让模型把上下文用在“核对结果”而不是“猜该调哪个工具”：
-
-| 工具 | 职责 | 核心安全护栏 |
+| 工具 | 职责 | 亮点 |
 | :--- | :--- | :--- |
-| **`session`** | `probe`、`open`（`window` / `web`）、`status`、`reconcile`、`close` | 默认 `work` + `ephemeral` 隔离浏览器；重试前用 `reconcile` 按原 `op_id` 核对状态 |
-| **`observe`** | 通过 `uia` 控件树或 `frame`（WGC 区域）观测窗口真实状态 | 密码框自动脱敏；返回 `rev` 与 `result_ref` 前置令牌 |
-| **`extract`** | 结构化抽取（`dom_interactive`、`table`、`article`、`records`、`ax_diff`、`screenshot`） | 支持 `compact` 与过滤读取，便于验证后端或页面实际落盘状态 |
-| **`act`** | 执行单步受保护操作或同窗/同页局部编辑 `sequence` | 强制携带 `op_id`、最新 `rev` 与 `expect` 令牌；服务端提交须显式传 `allow_commit: true` |
-| **`stop`** | 立即取消在途自动化动作 | 与原生 0ms 物理双击 `Esc` 急停互为补充 |
+| **`session`** | `probe`、`list_windows`、`open`（`window` / `web`）、`status`、`reconcile`、`close` | 查找窗口 HWND、绑定桌面应用、打开隔离工作页、按 `op_id` 核对状态 |
+| **`observe`** | 读取过滤后的 `uia` 控件树或 WGC 多区域 `frame` | `uia_view="find"` + `uia_filter` 省上下文；支持 1–8 个裁剪 `regions` |
+| **`extract`** | 结构化抽取网页（`dom_interactive`、`table`、`article`、`records`、`ax_diff`、`screenshot`） | `compact: true` 与过滤读取，直出干净 JSON |
+| **`act`** | 执行 UIA 调用/设值、DPI 感知键鼠、网页点击或批量 `sequence` | `verify_after="frame"` 返回 `region_delta`；网页提交支持 `allow_commit: true` |
+| **`stop`** | 立即取消在途自动化 | 配合原生 0ms 物理双击 `Esc` 急停 |
 
-**受保护网页提交调用示例（`act` + `allow_commit: true`）：**
+**受保护网页提交示例与真实 `reply()` 返回结构：**
 
 ```json
 {
@@ -154,10 +215,6 @@ WinPilot 刻意将 MCP 工具面收敛为 5 个正交原语，让模型把上下
   "allow_commit": true
 }
 ```
-
-*（桌面 UIA 按钮使用 `"steps": ["uia_invoke"]` 并传入 `observe(mode="uia")` 返回的 64 位十六进制 `uia_ref`，不传 `allow_commit`。）*
-
-**诚实返回示例（真实 `reply()` 结构）：**
 
 ```json
 {
@@ -175,57 +232,90 @@ WinPilot 刻意将 MCP 工具面收敛为 5 个正交原语，让模型把上下
 }
 ```
 
-完整参数与返回结构见 [docs/mcp-tools.md](docs/mcp-tools.md)。
+*（桌面 UIA 按钮使用 `"steps": ["uia_invoke"]` 并传入 `observe(mode="uia")` 返回的 64 位十六进制 `uia_ref`，不传 `allow_commit`。）*
+
+完整参数见 [docs/mcp-tools.md](docs/mcp-tools.md)。
 
 ---
 
-## 零 API Key 合成验证 Demo
-
-无需任何大模型 API Key，也不连外网，2 秒即可在本地复现三大真实故障与安全场景：
+## 系统架构
 
 <p align="center">
-  <img src="docs/assets/demo-scenarios.svg" alt="CardDesk Demo 三大验证场景" width="100%" />
+  <img src="docs/assets/architecture.svg" alt="WinPilot v0.1 架构图" width="100%" />
+</p>
+
+```mermaid
+flowchart LR
+    Client["MCP 客户端\n(Codex / Claude / Cursor / CLI)"] -->|stdio JSON-RPC\n5 个工具| Server["WinPilot MCP 服务\n与核心守护进程"]
+    Server --> Ledger["状态令牌与 op_id 账本"]
+    Server -->|Framed IPC| Observe["WinPilotObserve.exe\n过滤 UIA + 区域 WGC"]
+    Server -->|Framed IPC| Input["WinPilotInput.exe\nHWND 绑定 UIA / 输入"]
+    Server -->|共享内存| Watchdog["WinPilotWatchdog.exe\n0ms 双击 Esc 与真人让行"]
+    Server -->|隔离上下文| Browser["临时工作浏览器\n紧凑 DOM / 表格抽取"]
+```
+
+---
+
+## 2 秒本地体验（零 API Key）
+
+无需任何大模型 API Key，也不连外网，一行命令即可在本地编译并体验完整的 WinForms 桌面 + 本地回环网页流程：
+
+<p align="center">
+  <img src="docs/assets/demo-scenarios.svg" alt="CardDesk Demo 验证场景" width="100%" />
 </p>
 
 ```powershell
-# 无头自检：自动用 csc.exe 编译 CardDeskDemo.cs 并校验 3 大场景
+# 无头自检：自动用 csc.exe 编译 CardDeskDemo.cs 并跑通 3 组场景
 python examples/card_desk_demo/run_demo.py --self-test
 
-# 启动真实合成 WinForms 窗口 + 本地回环后端，配合 WinPilot MCP 交互式演示
+# 启动真实合成 WinForms 窗口 + 本地回环后端，配合 MCP 交互体验
 python examples/card_desk_demo/run_demo.py --scenario fake-success
 ```
 
-详细说明见 [examples/card_desk_demo/README.md](examples/card_desk_demo/README.md)。
+详细步骤见 [examples/card_desk_demo/README.md](examples/card_desk_demo/README.md)。
 
 ---
 
-## 诚实边界与路线图
+## 内置零打扰保护（顺手兜底，不添负担）
+
+在不打断正常自动化流畅度的前提下，WinPilot 默认为你兜住真实桌面场景最怕踩的坑：
+
+- **0ms 硬件急停**：随时物理双击键盘 `Esc`，通过共享内存立即终止在途自动化（`WinPilotWatchdog.exe`）。
+- **真人键鼠自动让行**：你一动鼠标或敲键盘，工具立刻让权，绝不跟你抢光标和焦点。
+- **严格 HWND 绑定与 `rev`/`expect` 校验**：弹窗突然抢焦点时绝不误敲进别的窗口；画面变化时精确指出失配字段，一轮即可刷新重试。
+- **防重复提交**：写入操作绑定唯一 `op_id` 本地 SQLite 账本，超时断连可先 `reconcile` 再决定是否重试。
+- **干净隔离与脱敏**：网页默认跑在独立临时配置（不碰个人标签和 Cookie）、原生层自动脱敏密码框、原生助手执行前做 `MANIFEST.json` SHA-256 校验。
+
+完整安全设计见 [SECURITY.md](SECURITY.md)。
+
+---
+
+## 范围说明与路线图
 
 ### v0.1 已包含
-- **Windows x64 桌面自动操作**：WGC 区域捕获、UI Automation 观测与调用、HWND 绑定输入、0ms 原生硬件 Watchdog。
-- **多区域操作后变化索引（`region_delta`）与封闭枚举失配诊断**：精确定位首个未匹配的视图字段（零回显敏感值），明确区分哪几块区域像素发生了变化。
-- **隔离临时工作浏览器**：`surface="work"` + `isolation="ephemeral"`，用于干净环境网页读取与回环结果核验。
-- **`op_id` 幂等账本**、`allow_commit` 写入确认闸门、密码框脱敏与 `MANIFEST.json` SHA-256 校验。
+- **Windows x64 原生桌面控制**：过滤式 UIA 读取与操作、多区域 WGC 截帧、`region_delta`、HWND 绑定与 DPI 感知输入、0ms Watchdog。
+- **隔离临时工作浏览器**：紧凑 `dom_interactive`、`table`、`article`、`records`、`ax_diff` 抽取与 `sequence` 批量局部编辑。
+- **零 Visual Studio 纯源码构建**（Windows 自带 `.NET 4.x` `csc.exe`）、801 项自动化测试与零 API Key 本地 Demo。
 
-### v0.1 明确不支持与边界说明
-- **不做通用网页业务自动对账**：在任意第三方网页上点击按钮，客户端无法凭单次点击证明服务端真实落盘 —— WinPilot 会如实返回 `business_result="unknown"`，要求通过回读确认。
-- **不接管日常个人浏览器**：v0.1 不附着、不修改用户日常使用的浏览器配置文件。
-- **仅支持 Windows x64**：暂不支持 macOS 与 Linux。
-- **命名说明**：本项目是独立的开源 Windows MCP 桌面控制工具，与其他可能重名的项目无关联。
+### 当前边界
+- **仅支持 Windows x64（Python 3.12+）**：暂不支持 macOS 与 Linux。
+- **v0.1 仅使用隔离浏览器**：不附着、不修改个人日常浏览器配置。
+- **如实回报结果**：通用界面点击返回 `business_result="unknown"`，需通过 `observe`/`extract` 回读确认最终业务落盘。
+- **命名说明**：本项目为独立开源的 Windows MCP 服务端，与其他可能重名的项目无关联。
 
 ### v0.2 路线图
 - 更细粒度的 UIA / AX 增量 Diff 与紧凑结构化变化摘要。
 - 可选非抢焦状态指示与只读急停历史诊断。
-- 面向多栏复杂桌面应用的更多零 API Key 验证样例。
+- 面向多栏复杂桌面工作流的更多零 API Key 基准样例。
 
 ---
 
 ## 文档与协议
 
-- [架构说明](docs/architecture.md)
 - [MCP 工具参考](docs/mcp-tools.md)
+- [架构说明](docs/architecture.md)
 - [原生构建与 SHA-256 校验](docs/native-build.md)
-- [安全模型与漏洞报告](SECURITY.md)
+- [安全模型](SECURITY.md)
 - [贡献指南](CONTRIBUTING.md)
 
 本项目基于 [MIT License](LICENSE) 开源。
