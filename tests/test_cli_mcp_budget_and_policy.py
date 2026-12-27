@@ -13,6 +13,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from jsonschema import Draft202012Validator
 import pywintypes
 import win32event
 import win32file as wf
@@ -285,7 +286,7 @@ class CliInvokeFocusPolicyEndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("bogus", json.dumps(out, ensure_ascii=False))
 
     async def test_fill_credential_still_locks_require_focused_through_cli_invoke(self):
-        target = dict(sec_lab.TARGET, exe_path=r"C:\Test\fixture.exe")
+        target = dict(sec_lab.TARGET, exe_path=sec_lab.FIXTURE_EXE)
         uia_obs = dict(target, dpi=96, bounds=[0, 0, 160, 120], client=[0, 0, 160, 120],
                        focused=False, uia=[], nodes=[], uia_available=True, truncated=False)
         self.fg.return_value = 22
@@ -487,6 +488,22 @@ class StdioMcpEndToEnd(unittest.IsolatedAsyncioTestCase):
                     self.assertLessEqual(len(wire), 13500)
                     self.assertEqual([t["name"] for t in listed["result"]["tools"]],
                                      ["session", "observe", "extract", "act", "stop"])
+
+                    act = next(t["inputSchema"] for t in listed["result"]["tools"] if t["name"] == "act")
+                    for tool in listed["result"]["tools"]:
+                        Draft202012Validator.check_schema(tool["inputSchema"])
+                    validator = Draft202012Validator(act)
+                    # Discovery is a superset; press remains web-only at dispatch.
+                    for args in (
+                        dict(BASE, **sec_lab.CLICK),
+                        dict(BASE, steps=["press"], key="Enter"),
+                        dict(BASE, steps=["key_hold"], key="W", duration_ms=150),
+                        seq_args(hotkey("Ctrl", "Z"), hotkey("Enter")),
+                    ):
+                        for policy in schema.FOCUS_POLICIES:
+                            self.assertTrue(validator.is_valid(dict(args, focus_policy=policy)), args)
+                        for bad in ("bogus", "", None, 1, True, []):
+                            self.assertFalse(validator.is_valid(dict(args, focus_policy=bad)), args)
 
                     async def call_tool(req_id, name, arguments):
                         resp = await rpc({

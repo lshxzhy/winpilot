@@ -19,7 +19,8 @@ import uuid
 
 from winpilot.core.endpoints import HOME
 
-HERE = HOME / "bin" if os.getenv("WINPILOT_DATA_DIR") else Path(__file__).resolve().parent / "bin"
+SOURCE_DIR = Path(__file__).resolve().parent
+HERE = HOME / "bin" if os.getenv("WINPILOT_DATA_DIR") else SOURCE_DIR / "bin"
 _FLAGS = subprocess.CREATE_NO_WINDOW
 _dispatch = ContextVar("native_dispatch", default=None)
 
@@ -34,6 +35,28 @@ def checked_dispatch():
         _dispatch.reset(token)
 
 
+def source_files():
+    # Binaries can live in a separate data directory; compiler inputs ship in the package.
+    return sorted(p for p in SOURCE_DIR.iterdir() if p.suffix.lower() == ".cs")
+
+
+def verify_sources(manifest):
+    """Binary-only installs need no source tree; partial or stale trees fail closed."""
+    sources = {p.name: p for p in source_files()}
+    if not sources:
+        return
+    expected = manifest.get("sources")
+    if not isinstance(expected, dict) or sources.keys() != expected.keys():
+        raise ValueError("SOURCE_SET_MISMATCH")
+    for name, path in sources.items():
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("SOURCE_HASH_MISMATCH " + name)
+        # Universal newlines and utf-8-sig match SourceHash in build_native.ps1.
+        data = path.read_text(encoding="utf-8-sig").encode("utf-8")
+        if hashlib.sha256(data).hexdigest() != expected[name]:
+            raise ValueError("SOURCE_HASH_MISMATCH " + name)
+
+
 def verify():
     scope = _dispatch.get()
     if scope is not None and HERE in scope:
@@ -46,6 +69,7 @@ def verify():
         path = HERE / name
         if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != manifest["sha256"][name]:
             raise ValueError("HASH_MISMATCH " + name)
+    verify_sources(manifest)
     if scope is not None:
         scope[HERE] = manifest
     return manifest

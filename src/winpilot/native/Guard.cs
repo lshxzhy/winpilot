@@ -184,7 +184,7 @@ internal unsafe class Ledger : IDisposable {
     internal bool Clear {get {return this[State]==0 && this[Count]==0 && this[InFlight]==0 && this[ReleaseError]==0;}}
     // Reserved v1 layout. Headless leases do not depend on a UI heartbeat.
     internal const int UiBeat=8, Visible=26;
-    internal const int HeartbeatTimeoutMs=220, SemanticHeartbeatTimeoutMs=2000, MaxDownMs=25;
+    internal const int HeartbeatTimeoutMs=220, SemanticHeartbeatTimeoutMs=2600, MaxDownMs=25;
     const int ApprovalTimeoutMs=80;
     internal const int RELEASED=0,INTENDED_DOWN=1,ACTIVE_DOWN=2;
     internal enum Fault {None, Button, Human, Focus, Disconnect, InputExit, GuardExit,
@@ -515,7 +515,7 @@ internal unsafe class Ledger : IDisposable {
             this[slot+3]=INTENDED_DOWN;
             if(index==0) this[Expires]=Wire.Now+Wire.Ms(permit.op=="key_hold"?permit.duration_ms+25:
                 permit.op=="mouse"?Math.Max(500,permit.duration_ms+200):
-                permit.op=="type_text"?MaxDownMs:500);
+                permit.op=="type_text"?ApprovalTimeoutMs+MaxDownMs:500);
             this[Count]=index+1;
             long n=this[Ask]+1;
             this[Ask]=n;

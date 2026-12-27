@@ -518,21 +518,23 @@ internal partial class Observe {
                 if(r.proof=="source") throw new InvalidOperationException("NO_NEW_FRAME");
                 var t=Target.Bind(r.hwnd);
                 if(t.pid!=r.pid || t.started!=r.start_ticks) throw new InvalidOperationException("TARGET_CHANGED");
-                if(t.PasswordStyle) throw new InvalidOperationException("SENSITIVE");
+                Privacy(new Query {target=t});
                 Rect ext;
                 if(DwmGetWindowAttribute(t.Handle,9,out ext,16)!=0)
                     throw new InvalidOperationException("NO_FRAME_TRANSFORM");
                 if(windows.Count>=4) Drop(windows[0]);
                 entry=new StreamWindow(new Query {target=t,inspect=true},ext);
-            } else windows.Remove(entry);
+            } else {
+                if(entry.target.pid!=r.pid || entry.target.started!=r.start_ticks)
+                    throw new InvalidOperationException("TARGET_CHANGED");
+                Privacy(new Query {target=entry.target});
+                windows.Remove(entry);
+            }
             windows.Add(entry);
-            if(entry.target.pid!=r.pid || entry.target.started!=r.start_ticks)
-                throw new InvalidOperationException("TARGET_CHANGED");
-            if(entry.target.PasswordStyle) throw new InvalidOperationException("SENSITIVE");
             var result=entry.Grab(r);
             CheckGate();
             if(!entry.Valid()) throw new InvalidOperationException("TARGET_CHANGED");
-            if(entry.target.PasswordStyle) throw new InvalidOperationException("SENSITIVE");
+            Privacy(new Query {target=entry.target});
             return result;
         }
     }

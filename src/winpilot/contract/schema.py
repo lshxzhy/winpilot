@@ -160,7 +160,7 @@ COORD = {"type": "number", "minimum": 0, "maximum": 65535}
 KEY = {"type": "string", "pattern": "^[A-Za-z0-9]{1,20}$"}
 
 
-def _sequence_keys(combinations):
+def sequence_keys_schema(combinations):
     names = dict.fromkeys(name for chord in combinations for name in chord)
     return {"type": "array", "minItems": 1, "maxItems": 2, "items": {"type": "string", **choice(*names)}}
 
@@ -680,7 +680,7 @@ TOOLS = {
                     "direction": choice("up", "down", "left", "right"),
                     "pixels": {**POS, "maximum": 100000},
                     "text": {"type": "string", "minLength": 1, "maxLength": TEXT_LIMIT},
-                    "keys": _sequence_keys(VERIFIED_EDIT_HOTKEYS),
+                    "keys": sequence_keys_schema(VERIFIED_EDIT_HOTKEYS),
                 },
             },
         },
@@ -1125,7 +1125,7 @@ def validate(method, args, *, ordinary_window=False):
         props = spec["properties"]
         sequence = props["sequence"]
         child = sequence["items"]
-        fields = child["properties"] | {"keys": _sequence_keys(SEQUENCE_HOTKEYS)}
+        fields = child["properties"] | {"keys": sequence_keys_schema(SEQUENCE_HOTKEYS)}
         sequence = sequence | {"items": child | {"properties": fields}}
         spec = spec | {"properties": props | {"sequence": sequence}}
     validator = Draft202012Validator(spec)

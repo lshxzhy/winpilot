@@ -3,6 +3,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -266,6 +267,10 @@ class Policies(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.writes or self.service.ledger.pending())
 
     async def test_window_extension_records_input_pool_native_build_in_service_meta(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(bridge, "HERE", root))
+        self.enterContext(patch.object(bridge, "SOURCE_DIR", root))
+        self.enterContext(patch.object(workers, "HERE", root))
         pool = SimpleNamespace(process=None, pid=None)
         files = {f"WinPilot{part}.exe": f"ext-{part}".encode() for part in ("Input", "Observe", "Watchdog")}
 
@@ -307,6 +312,10 @@ class Policies(unittest.IsolatedAsyncioTestCase):
 
 class NativeBuild(unittest.TestCase):
     def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(bridge, "HERE", root))
+        self.enterContext(patch.object(bridge, "SOURCE_DIR", root))
+        self.enterContext(patch.object(workers, "HERE", root))
         self.enterContext(patch.object(workers, "_last_native_build", "unknown"))
         self.manifest = {"version": "2.0.0", "sha256": {
             f"WinPilot{part}.exe": "a"*64 for part in ("Input", "Observe", "Watchdog")}}

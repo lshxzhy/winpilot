@@ -13,6 +13,9 @@ import threading
 
 from winpilot.contract.content import split_content
 from winpilot.contract.schema import (
+    FOCUS_POLICIES,
+    SEQUENCE_HOTKEYS,
+    sequence_keys_schema,
     ID,
     POS,
     ContractError,
@@ -651,6 +654,10 @@ def _input_schema(name, schema):
     props = projected["properties"]
     for key in ("v", "rid"):
         props.pop(key)
+    if name == "act":
+        # Discovery describes the client envelope. The service checks the actual window.
+        props["focus_policy"] = {"enum": list(FOCUS_POLICIES), "description": "Window actions only."}
+        props["sequence"]["items"]["properties"]["keys"] = sequence_keys_schema(SEQUENCE_HOTKEYS)
     return projected
 
 

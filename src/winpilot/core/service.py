@@ -1546,6 +1546,7 @@ class Service:
         files = (
             root / "MANIFEST.json",
             *(root / f"WinPilot{part}.exe" for part in ("Input", "Watchdog", "Observe")),
+            *bridge.source_files(),
         )
         stamps = []
         for path in files:

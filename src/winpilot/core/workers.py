@@ -1005,11 +1005,11 @@ def inspect_diagnostic(target, args):
             "content_screen",
         )
         out = {k: obj[k] for k in (*IDENTITY, "dpi", "bounds", "client", "focused", *frame_fields) if k in obj}
-        out["uia"] = [
-            {k: n.get(k) for k in ("auto_id", "name", "control_type", "rect", "focused")}
-            for n in obj.get("uia", [])[:150]
-        ]
         if args.get("mode") != "frame":
+            out["uia"] = [
+                {k: n.get(k) for k in ("auto_id", "name", "control_type", "rect", "focused")}
+                for n in obj.get("uia", [])[:150]
+            ]
             # Caret blinking changes the pixel hash without changing any UIA control.
             # Never use frame-only state to authorize a UIA-bound action.
             for field in frame_fields:

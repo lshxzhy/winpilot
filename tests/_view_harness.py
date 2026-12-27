@@ -4,7 +4,7 @@ import base64
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, gettempdir
 import time
 import unittest
 from unittest.mock import MagicMock, patch
@@ -16,6 +16,7 @@ from winpilot.core import workers
 from winpilot.core.freshness import digest
 from winpilot.core.service import Service
 
+FIXTURE_EXE = str(Path(gettempdir()) / "fixture.exe")
 TARGET = dict(hwnd=21, pid=8, start_ticks=1, exe_path="Fixture.exe")
 RECT = (0, 0, 160, 120)
 GEOM = (RECT, RECT, 96)
@@ -23,7 +24,7 @@ BOXES = [[0, 0, 40, 40], [80, 0, 40, 40]]
 CLICK = dict(steps=["mouse"], action="click", coord_space="client_physical", x=20, y=20)
 REF = "a" * 64
 EDIT = dict(role="ControlType.Edit", uia_ref=REF, enabled=True, focused=True, name="")
-SET = dict(op="uia_set_value", uia_ref=REF, text=r"C:\Test\Folder")
+SET = dict(op="uia_set_value", uia_ref=REF, text=str(Path(gettempdir()) / "Folder"))
 ACK = dict(
     ok=True,
     sent=1,
@@ -39,7 +40,7 @@ ROW = dict(hwnd=31, pid=32, start_ticks=3, hops=1)
 
 
 def window(hwnd):
-    return dict(hwnd=hwnd, pid=hwnd + 1, start_ticks=3, exe_path=r"C:\Test\fixture.exe")
+    return dict(hwnd=hwnd, pid=hwnd + 1, start_ticks=3, exe_path=FIXTURE_EXE)
 
 
 def frame(t, first, other):

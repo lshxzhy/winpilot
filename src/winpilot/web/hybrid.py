@@ -249,10 +249,10 @@ SNAPSHOT = (
    part.article.title=data.title;
    return {...data,...part};
  }
- if(mode==='dom_interactive' || mode==='ax_diff'){
-   const password="""
+ const password="""
     + SECRET
     + r""";
+ if(mode==='dom_interactive' || mode==='ax_diff'){
    const resolveTarget="""
     + RESOLVE_LINK
     + r""";
@@ -319,8 +319,15 @@ SNAPSHOT = (
    data.tables=selected ? [part.items] : [];
  }
  if(mode==='records' && recipe){
-   const read=e=>e && visible(e) && !e.closest('script,style,template,textarea,select,input') &&
-     !e.querySelector('textarea,select,input') ? text(e) : null;
+   const read=e=>{
+     if(!e || !visible(e)) return null;
+     if(password(e) || Array.from(e.querySelectorAll('input,textarea,select')).some(password)){
+       data.secret=true;
+       return null;
+     }
+     return !e.closest('script,style,template,textarea,select,input') &&
+       !e.querySelector('textarea,select,input') ? text(e) : null;
+   };
    const fields=Object.keys(recipe.columns);
    try{
      if(recipe.selector){
@@ -354,6 +361,11 @@ TARGET = (
  const formAction="""
     + FORM_ACTION
     + r""";
+ const secret="""
+    + SECRET
+    + r""";
+ if(args.steps?.[0]==='press' && args.key==='Enter' &&
+    (secret(e) || (e.form && Array.from(e.form.elements).some(secret)))) return {manual:true};
  const fa=formAction(e,resolveLink);
  const hrefRaw=e.matches('a[href]')?e.href:'';
  const href=resolveLink(hrefRaw);
@@ -1076,6 +1088,9 @@ class Hybrid:
             self.next_ref = nxt
         if data.get("error"):
             raise ValueError(data["error"])
+        if mode == "records" and data.get("secret"):
+            self.clear_records()
+            raise Blocked("SENSITIVE", "Record contains a sensitive input.")
         if data.get("table_error"):
             raise ValueError("TABLE_INDEX")
         if data.get("selector_error"):
@@ -1282,6 +1297,8 @@ class Hybrid:
                 actual = await node.evaluate(TARGET, point)
             else:
                 actual = await page.evaluate("args=>(" + TARGET + ")(null,args)", point)
+        if actual.get("manual"):
+            raise BeforeSend("MANUAL_ONLY")
         if actual.get("stale") or self.epoch != epoch:
             raise BeforeSend("STALE")
         if actual.get("invalid") or any(

@@ -418,11 +418,16 @@ internal class Target {
         return g.focus!=IntPtr.Zero?g.focus:window;
     }
     [DllImport("user32")] static extern IntPtr GetWindow(IntPtr hwnd,int command);
+    [DllImport("user32", CharSet=CharSet.Unicode)] static extern uint RealGetWindowClass(IntPtr hwnd,StringBuilder text,uint size);
     internal bool Enabled {get {return IsWindowEnabled(Handle);}}
+    static bool IsEditClass(string name) {
+        return String.Equals(name,"Edit",StringComparison.OrdinalIgnoreCase);
+    }
     internal static bool PlainEdit(IntPtr field) {
         var cls=new StringBuilder(128);
-        return GetClassName(field,cls,cls.Capacity)>0 &&
-            String.Equals(cls.ToString(),"Edit",StringComparison.OrdinalIgnoreCase);
+        if(GetClassName(field,cls,cls.Capacity)>0 && IsEditClass(cls.ToString())) return true;
+        cls.Clear();
+        return RealGetWindowClass(field,cls,(uint)cls.Capacity)>0 && IsEditClass(cls.ToString());
     }
     // This is evidence only, never authority to walk a foreign subtree as our own.
     internal int DialogDistance(IntPtr w) {
