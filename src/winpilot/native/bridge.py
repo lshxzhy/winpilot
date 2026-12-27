@@ -1,6 +1,8 @@
 """Local native workers. Trusted coordinator owns the journal and scope."""
 
 import atexit
+from contextlib import contextmanager
+from contextvars import ContextVar
 import copy
 import hashlib
 from collections import OrderedDict
@@ -19,9 +21,23 @@ from winpilot.core.endpoints import HOME
 
 HERE = HOME / "bin" if os.getenv("WINPILOT_DATA_DIR") else Path(__file__).resolve().parent / "bin"
 _FLAGS = subprocess.CREATE_NO_WINDOW
+_dispatch = ContextVar("native_dispatch", default=None)
+
+
+@contextmanager
+def checked_dispatch():
+    """Share one verification across resolver and transport, never across requests."""
+    token = _dispatch.set({})
+    try:
+        yield
+    finally:
+        _dispatch.reset(token)
 
 
 def verify():
+    scope = _dispatch.get()
+    if scope is not None and HERE in scope:
+        return scope.pop(HERE)
     manifest = json.loads((HERE / "MANIFEST.json").read_bytes(), object_pairs_hook=_unique)
     if manifest["protocol"] != 2 or manifest["version"] != "2.0.0":
         raise ValueError("PROTOCOL")
@@ -30,6 +46,8 @@ def verify():
         path = HERE / name
         if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != manifest["sha256"][name]:
             raise ValueError("HASH_MISMATCH " + name)
+    if scope is not None:
+        scope[HERE] = manifest
     return manifest
 
 

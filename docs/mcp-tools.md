@@ -56,7 +56,8 @@ Captures live state from a bound window or web session and mints fresh precondit
 - `mode`: `"uia"` (UI Automation tree) or `"frame"` (WGC region capture).
 - `uia_view`: `"full"`, `"focus"`, or `"find"`.
 - `uia_filter`: Narrow UIA output by `auto_id`, `name_contains`, `roles`, and `limit`.
-- `regions`: Capture 1–8 targeted screen regions in a single frame.
+- `regions`: Capture 1–8 targeted screen regions in a single frame (`[left, top, width, height]` in unscaled `frame_physical` pixels).
+- **Output metadata**: Frame observations attach output-only `data.coord_meta` (for exact preview-to-frame / screen / `client_physical` coordinate mapping) and, when cross-process embedded child canvases are present, generation-bound `data.surfaces` tokens (`surface_ref`) that can be passed as `expect` on subsequent window actions.
 
 ### Example
 
@@ -109,6 +110,10 @@ Executes a single guarded action (or a bounded local edit `sequence`) against a 
 - `expect`: Exact `data.result_ref` token from that same `observe` or `extract`.
 - `steps`: Single-item array naming the step (e.g., `["uia_set_value"]`, `["uia_invoke"]`, `["click_ref"]`, `["fill_ref"]`, `["sequence"]`).
 - `allow_commit`: Defaults to `false`. Used on supported commit actions (such as web `click_ref` or `submit`) to explicitly authorize server-mutating submissions; omitted on desktop UIA control actions like `uia_invoke` / `uia_set_value`.
+- `focus_policy` *(window actions)*: Optional focus arbitration policy — `"auto_when_idle"` (default), `"keep_background"` (never steal focus; refuse if not foreground), or `"require_focused"`.
+- `key_hold` *(window actions)*: Requires `duration_ms` (`1..5000`) and **either** canonical `key` (resolved against the target window's keyboard layout from the unified Set 1 keymap) **or** raw `scancode` (`1..127`) + `extended` (`true`/`false`).
+- `sequence` *(window actions)*: On confirmed ordinary windows, supports expanded local editing hotkeys (`Ctrl+Z/Y/C/V/X`, `Backspace`, `Delete`, `Tab`, `Shift+Tab`, `Escape`, `Up`/`Down`/`PageUp`/`PageDown`) in addition to verified edit keys; on `#32770` file/folder pickers, remains scoped to verified picker edits.
+- **Runtime provenance (`meta`)**: Every response includes `meta.service_build`, `meta.contract_version`, and `meta.native_build_id`.
 
 ### Example 1: Desktop UIA Fill & Invoke
 

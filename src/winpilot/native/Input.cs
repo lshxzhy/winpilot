@@ -11,9 +11,19 @@ using F=Ledger.Fault;
 
 internal sealed class Input : NativeWindow {
     internal sealed class InputPermit : Permit {
-        public uint input_stamp {get;set;}
+        public long[] children {get;set;}
+        public uint? input_stamp {get;set;}
         public string sequence_identity {get;set;}
         public string expected_value {get;set;}
+        public bool guard_report {get;set;}
+        public object ordinary_window {get;set;}
+        internal bool Ordinary {get {return Object.Equals(ordinary_window,true);}}
+        internal bool standaloneEnter;
+        // Keep omitted distinct from zero/false/null and avoid serializer coercion.
+        internal static readonly object Missing=new object();
+        public object key=Missing,scancode=Missing,extended=Missing;
+        internal IntPtr layout;
+        internal Binding hold;
         object _holdBefore, _holdAfter;
         internal bool _holdBeforeSet, _holdAfterSet;
         public object hold_before_ms {
@@ -45,6 +55,10 @@ internal sealed class Input : NativeWindow {
     static extern IntPtr SendMessageTimeout(IntPtr w,int msg,IntPtr a,IntPtr b,
         int flags,int timeout,out IntPtr result);
     [DllImport("user32")] static extern uint MapVirtualKey(uint value,uint mode);
+    [DllImport("user32")] static extern int MapVirtualKeyEx(int value,int mode,IntPtr layout);
+    [DllImport("user32")] static extern IntPtr GetKeyboardLayout(int thread);
+    [DllImport("user32")] static extern int GetWindowThreadProcessId(IntPtr w,out int pid);
+    [DllImport("user32")] static extern IntPtr GetWindow(IntPtr w,int command);
     readonly Ledger l;
     readonly IntPtr raw=Marshal.AllocHGlobal(128);
     const int Quit=0x8011;
@@ -108,21 +122,177 @@ internal sealed class Input : NativeWindow {
         }
         return -1;
     }
-    static int VirtualKey(string name) {
-        switch(name.ToUpperInvariant()) {
-            case "CTRL": case "CONTROL": return 0xa2;
-            case "SHIFT": return 0xa0;
-            case "ALT": return 0xa4;
-            case "WIN": return 0x5b;
-            case "ESC": return 27;
+    internal sealed class Binding {
+        internal readonly int vk,scan;
+        internal readonly string name;
+        internal readonly bool hotkey;
+        internal bool Extended {get {return (scan>>8)==0xe0;}}
+        internal Binding(int v,int s,string n=null,bool h=false) {vk=v;scan=s;name=n;hotkey=h;}
+    }
+    static readonly Dictionary<string,Binding> keymap=new Dictionary<string,Binding>(StringComparer.OrdinalIgnoreCase);
+    static readonly HashSet<string> verifiedChords,ordinaryChords;
+    static void Add(int vk,int scan,string names,bool hotkey=true) {
+        var aliases=names.Split(' ');
+        var binding=new Binding(vk,scan,aliases[0],hotkey);
+        foreach(string alias in aliases) keymap.Add(alias,binding);
+    }
+    static Input() {
+        // Generated from contract.keymap and protocol by test_winpilot_p3_keymap.native_bindings.
+        // BEGIN KEYMAP
+        Add(0x51,0x10,"Q");
+        Add(0x57,0x11,"W");
+        Add(0x45,0x12,"E");
+        Add(0x52,0x13,"R");
+        Add(0x54,0x14,"T");
+        Add(0x59,0x15,"Y");
+        Add(0x55,0x16,"U");
+        Add(0x49,0x17,"I");
+        Add(0x4f,0x18,"O");
+        Add(0x50,0x19,"P");
+        Add(0x41,0x1e,"A");
+        Add(0x53,0x1f,"S");
+        Add(0x44,0x20,"D");
+        Add(0x46,0x21,"F");
+        Add(0x47,0x22,"G");
+        Add(0x48,0x23,"H");
+        Add(0x4a,0x24,"J");
+        Add(0x4b,0x25,"K");
+        Add(0x4c,0x26,"L");
+        Add(0x5a,0x2c,"Z");
+        Add(0x58,0x2d,"X");
+        Add(0x43,0x2e,"C");
+        Add(0x56,0x2f,"V");
+        Add(0x42,0x30,"B");
+        Add(0x4e,0x31,"N");
+        Add(0x4d,0x32,"M");
+        Add(0x31,0x02,"D1 1");
+        Add(0x32,0x03,"D2 2");
+        Add(0x33,0x04,"D3 3");
+        Add(0x34,0x05,"D4 4");
+        Add(0x35,0x06,"D5 5");
+        Add(0x36,0x07,"D6 6");
+        Add(0x37,0x08,"D7 7");
+        Add(0x38,0x09,"D8 8");
+        Add(0x39,0x0a,"D9 9");
+        Add(0x30,0x0b,"D0 0");
+        Add(0x70,0x3b,"F1");
+        Add(0x71,0x3c,"F2");
+        Add(0x72,0x3d,"F3");
+        Add(0x73,0x3e,"F4");
+        Add(0x74,0x3f,"F5");
+        Add(0x75,0x40,"F6");
+        Add(0x76,0x41,"F7");
+        Add(0x77,0x42,"F8");
+        Add(0x78,0x43,"F9");
+        Add(0x79,0x44,"F10");
+        Add(0x7a,0x57,"F11");
+        Add(0x7b,0x58,"F12");
+        Add(0x7c,0x64,"F13");
+        Add(0x7d,0x65,"F14");
+        Add(0x7e,0x66,"F15");
+        Add(0x7f,0x67,"F16");
+        Add(0x80,0x68,"F17");
+        Add(0x81,0x69,"F18");
+        Add(0x82,0x6a,"F19");
+        Add(0x83,0x6b,"F20");
+        Add(0x84,0x6c,"F21");
+        Add(0x85,0x6d,"F22");
+        Add(0x86,0x6e,"F23");
+        Add(0x87,0x76,"F24");
+        Add(0xa0,0x2a,"LShift LShiftKey LeftShift");
+        Add(0xa0,0x2a,"Shift");
+        Add(0xa2,0x1d,"LCtrl LControlKey LControl LeftCtrl LeftControl");
+        Add(0xa2,0x1d,"Ctrl Control");
+        Add(0xa4,0x38,"LAlt LMenu LeftAlt");
+        Add(0xa4,0x38,"Alt");
+        Add(0x5b,0xe05b,"LWin");
+        Add(0x5b,0xe05b,"Win");
+        Add(0xa1,0x36,"RShift RShiftKey RightShift");
+        Add(0xa3,0xe01d,"RCtrl RControlKey RControl RightCtrl RightControl");
+        Add(0xa5,0xe038,"RAlt RMenu RightAlt");
+        Add(0x5c,0xe05c,"RWin");
+        Add(0x5d,0xe05d,"Apps");
+        Add(0x1b,0x01,"Escape Esc");
+        Add(0x08,0x0e,"Backspace Back");
+        Add(0x09,0x0f,"Tab");
+        Add(0x0d,0x1c,"Enter Return MainEnter");
+        Add(0x20,0x39,"Space Spacebar");
+        Add(0x14,0x3a,"CapsLock Capital");
+        Add(0x91,0x46,"ScrollLock Scroll");
+        Add(0x2c,0xe037,"PrintScreen Snapshot");
+        Add(0x13,0xe11d45,"Pause PauseBreak",false);
+        Add(0x2d,0xe052,"Insert Ins");
+        Add(0x2e,0xe053,"Delete Del");
+        Add(0x24,0xe047,"Home");
+        Add(0x23,0xe04f,"End");
+        Add(0x21,0xe049,"PageUp PgUp Prior");
+        Add(0x22,0xe051,"PageDown PgDn Next");
+        Add(0x25,0xe04b,"Left ArrowLeft");
+        Add(0x26,0xe048,"Up ArrowUp");
+        Add(0x27,0xe04d,"Right ArrowRight");
+        Add(0x28,0xe050,"Down ArrowDown");
+        Add(0x90,0x45,"NumLock");
+        Add(0x0d,0xe01c,"NumPadEnter KPEnter NumEnter KeypadEnter",false);
+        Add(0x60,0x52,"NumPad0");
+        Add(0x61,0x4f,"NumPad1");
+        Add(0x62,0x50,"NumPad2");
+        Add(0x63,0x51,"NumPad3");
+        Add(0x64,0x4b,"NumPad4");
+        Add(0x65,0x4c,"NumPad5");
+        Add(0x66,0x4d,"NumPad6");
+        Add(0x67,0x47,"NumPad7");
+        Add(0x68,0x48,"NumPad8");
+        Add(0x69,0x49,"NumPad9");
+        Add(0x6a,0x37,"Multiply");
+        Add(0x6b,0x4e,"Add");
+        Add(0x6d,0x4a,"Subtract");
+        Add(0x6e,0x53,"Decimal");
+        Add(0x6f,0xe035,"Divide");
+        verifiedChords=new HashSet<string>{"Ctrl+A","Home","End","Left","Right","Enter"};
+        ordinaryChords=new HashSet<string>{"Ctrl+A","Home","End","Left","Right","Enter","Ctrl+Z","Ctrl+Y","Ctrl+C","Ctrl+V","Ctrl+X","Backspace","Delete","Tab","Shift+Tab","Escape","Up","Down","PageUp","PageDown"};
+        // END KEYMAP
+    }
+    internal static Binding VirtualKey(string name,bool hold=false) {
+        Binding key;
+        if(name==null || !keymap.TryGetValue(name,out key)) throw new InvalidOperationException("KEY_NAME");
+        foreach(char c in name) if(c>127) throw new InvalidOperationException("KEY_NAME");
+        // No E1/multibyte truncation or VK-only approximation of keypad Enter.
+        if((!hold && !key.hotkey) || (key.scan>0x7f && !key.Extended))
+            throw new InvalidOperationException("NOT_SUPPORTED");
+        return key;
+    }
+    static IntPtr Layout(Permit p) {
+        int pid;
+        int tid=GetWindowThreadProcessId(p.surface==null?new IntPtr(p.target.focus):p.surface.Leaf,out pid);
+        if(tid==0 || pid!=(p.surface==null?p.pid:p.surface.child_pid))
+            throw new InvalidOperationException("TARGET_CHANGED");
+        IntPtr layout=GetKeyboardLayout(tid);
+        if(layout==IntPtr.Zero) throw new InvalidOperationException("NOT_SUPPORTED");
+        return layout;
+    }
+    internal static Binding ResolveHold(InputPermit p,IntPtr layout) {
+        const int VscToVkEx=3,VkToVscEx=4;
+        if(p.key==InputPermit.Missing) {
+            int raw=(int)p.scancode|((bool)p.extended?0xe000:0);
+            int vk=MapVirtualKeyEx(raw,VscToVkEx,layout);
+            if(vk<8 || vk>=255) throw new InvalidOperationException("NOT_SUPPORTED");
+            return new Binding(vk,raw);
         }
-        Keys k;
-        if(!Enum.TryParse<Keys>(name,true,out k) || (int)k<8 || (int)k>=255 ||
-           !Enum.IsDefined(typeof(Keys),k) || name.Contains(",") || Char.IsDigit(name[0]))
-            throw new InvalidOperationException("KEY_NAME");
-        if(k==Keys.ControlKey || k==Keys.ShiftKey || k==Keys.Menu || k==Keys.Packet)
-            throw new InvalidOperationException("KEY_NAME");
-        return (int)k;
+        var key=VirtualKey(p.key as string,true);
+        int scan=key.scan;
+        // Letters/digits follow the target layout. The other positions are
+        // physical: VK_RETURN alone cannot distinguish the two Enter keys,
+        // nor can VK->VSC infer E0 navigation vs. the numeric keypad.
+        if(key.vk>=0x30 && key.vk<=0x39 || key.vk>=0x41 && key.vk<=0x5a) {
+            scan=MapVirtualKeyEx(key.vk,VkToVscEx,layout);
+            if(scan<1 || scan>0x7f) throw new InvalidOperationException("NOT_SUPPORTED");
+        }
+        // A keypad digit's reverse VK depends on NumLock; check forward instead.
+        bool keypad=key.vk>=0x60 && key.vk<=0x69 || key.vk==0x6e;
+        if(keypad ? MapVirtualKeyEx(key.vk,VkToVscEx,layout)!=scan :
+                    MapVirtualKeyEx(scan,VscToVkEx,layout)!=key.vk)
+            throw new InvalidOperationException("NOT_SUPPORTED");
+        return new Binding(key.vk,scan);
     }
     bool Delay(int ms) {
         long until=Wire.Now+Wire.Ms(ms);
@@ -182,22 +352,35 @@ internal sealed class Input : NativeWindow {
         var ip=p as InputPermit;
         int holdBefore=ip!=null?ip.HoldBeforeMs:0;
         int holdAfter=ip!=null?ip.HoldAfterMs:0;
-        if(p.action=="click" && button==1 && p.target.ClassName=="#32770")
+        if(p.surface==null && p.action=="click" && button==1 && p.target.ClassName=="#32770")
             confirmation=IsConfirm(p.target,WindowFromPoint(a),false);
         for(int n=0;n<(p.action=="double_click"?2:1);n++) {
-            if(!l.CheckHit(a,true,Ledger.HitPhase.PrePressStart) || !l.Press(button)) return false;
+            if(!l.CheckHit(a,true,Ledger.HitPhase.PrePressStart) || !l.Press(button,at:a)) return false;
             if(p.action=="drag") {
                 if(holdBefore>0 && !Delay(holdBefore)) return false;
                 int steps=20,dt=p.duration_ms==0?6:Math.Max(1,p.duration_ms/steps);
                 for(int i=1;i<=steps;i++) {
                     var next=DragStepPoint(a,b,i,steps);
                     if(!Delay(dt) || !l.Move(next)) return false;
+                    if(p.surface!=null && !l.CheckHit(next,true,Ledger.HitPhase.DragMove)) return false;
                 }
                 if(holdAfter>0 && !Delay(holdAfter)) return false;
             }
-            if(!Delay(6) || !l.CheckHit(b,true,Ledger.HitPhase.PreReleaseEnd) || !l.Release() || !Delay(12)) return false;
+            if(!Delay(6)) return false;
+            l.At(Ledger.Stage.up);
+            if(!l.CheckHit(b,true,Ledger.HitPhase.PreReleaseEnd) || !l.Release()) return false;
+            l.At(Ledger.Stage.verify);
+            if(!Delay(12)) return false;
+            if(p.surface!=null && p.surface.focus_only) break;
         }
         return true;
+    }
+    static void RequireOrdinary(Target target) {
+        // Replay the classification on the live root. GW_OWNER and
+        // WS_EX_DLGMODALFRAME also cover custom dialogs without #32770.
+        if(String.IsNullOrEmpty(target.ClassName) || target.ClassName=="#32770" ||
+           GetWindow(target.Handle,4)!=IntPtr.Zero || (GetWindowLong(target.Handle,-20)&1)!=0)
+            throw new InvalidOperationException("MANUAL_ONLY");
     }
     bool Dispatch(Permit p) {
         if(p.op=="mouse") return Mouse(p);
@@ -206,18 +389,28 @@ internal sealed class Input : NativeWindow {
             if(local!=null && local.sequence_identity!=null) {
                 p.target.CheckPolicy();
                 var field=new IntPtr(p.target.focus);
-                if(p.target.identity!=local.sequence_identity || !Target.PlainEdit(field) ||
+                if(p.target.identity!=local.sequence_identity || field==IntPtr.Zero ||
                    !p.target.LocalControl((int)p.target.focus)) throw new InvalidOperationException("TARGET_CHANGED");
-                CheckEdit(field);
-                bool found=false;
-                foreach(var node in BoundTree.Walk(p.target,CheckLease)) {
-                    if(node.role==ControlType.Edit.ProgrammaticName &&
-                       (long)(uint)node.element.Cached.NativeWindowHandle==p.target.focus) found=true;
-                }
-                if(!found) throw new InvalidOperationException("UIA_REF_STALE");
-                if(local.expected_value!=null) {
-                    VerifyFolder(p.target,field,local.expected_value);
-                    confirmation=true;
+                if(local.Ordinary) {
+                    BoundTree.CheckMask(field,100,true);
+                    var focused=AutomationElement.FocusedElement;
+                    if(focused==null) throw new InvalidOperationException("FOCUS");
+                    BoundTree.Check(p.target,focused,true);
+                    RequireOrdinary(p.target);
+                } else {
+                    if(!Target.PlainEdit(field)) throw new InvalidOperationException("TARGET_CHANGED");
+                    CheckEdit(field);
+                    bool found=false;
+                    foreach(var node in BoundTree.Walk(p.target,CheckLease)) {
+                        if(node.role==ControlType.Edit.ProgrammaticName &&
+                           (long)(uint)node.element.Cached.NativeWindowHandle==p.target.focus) found=true;
+                    }
+                    if(!found) throw new InvalidOperationException("UIA_REF_STALE");
+                    if(local.expected_value!=null) {
+                        if(!p.target.FilePicker()) throw new InvalidOperationException("MANUAL_ONLY");
+                        VerifyFolder(p.target,field,local.expected_value);
+                        confirmation=true;
+                    }
                 }
                 var info=new LastInput {size=8};
                 p.target.CheckPolicy();
@@ -227,30 +420,25 @@ internal sealed class Input : NativeWindow {
                 }
                 if(!l.Check() || Ledger.Occupied()) return false;
             }
+            if(local!=null && local.standaloneEnter) RequireOrdinary(p.target);
             foreach(string name in p.keys) {
-                int k=VirtualKey(name);
-                bool ext=(k>=33 && k<=46) || (k>=91 && k<=93) || k==163 || k==165 || k==111;
-                if(!l.Press(k,0,ext)) return false;
+                var key=VirtualKey(name);
+                if(!l.Press(key.vk,0,key.Extended)) return false;
             }
             return Delay(8);
         }
         if(p.op=="key_hold") {
-            int vk=(int)MapVirtualKey((uint)(p.scancode|(p.extended?0xe000:0)),3);
-            return vk>=8 && l.Press(vk,p.scancode,p.extended) && Delay(p.duration_ms);
+            var local=(InputPermit)p;
+            if(Layout(p)!=local.layout) throw new InvalidOperationException("TARGET_CHANGED");
+            var key=local.hold;
+            if(key.vk==13) RequireOrdinary(p.target);
+            return l.Press(key.vk,key.scan&0xff,key.Extended) && Delay(p.duration_ms);
         }
         if(p.op=="fill_credential") {
             bucket=Vault.Fill(p,l);
             return bucket!=null;
         }
         return false;
-    }
-    static F ProbeFault(InvalidOperationException e) {
-        switch(e.Message) {
-            case "SENSITIVE": return F.SENSITIVE;
-            case "UIA_TIMEOUT": return F.UIA_TIMEOUT;
-            case "TARGET_CHANGED": return F.TARGET_CHANGED;
-            default: return F.Unavailable;
-        }
     }
     // Keep slow provider calls off the input thread. A timed-out probe has
     // no access to the ledger and cannot issue input when it returns.
@@ -412,6 +600,7 @@ internal sealed class Input : NativeWindow {
         return VerifyPrefix(p,before,p.text.Length) && sent;
     }
     bool VerifyPrefix(Permit p,TextState before,int units) {
+        l.At(Ledger.Stage.verify);
         // Async editors may lag; only repeat the read, never send another packet.
         long until=Wire.Now+Wire.Ms(650);
         do {
@@ -711,14 +900,18 @@ internal sealed class Input : NativeWindow {
                 p.target.VerifyFast();
                 if(!SameClient(p.target)) {l.Halt(F.TARGET_CHANGED);return;}
             } else p.target.Verify();
+            if(p.surface!=null) {
+                var leaf=new Target {hwnd=p.surface.child_hwnd,pid=p.surface.child_pid,started=p.surface.child_start_ticks};
+                leaf.VerifyFast(); // paired with the writer's pinned process handle
+            }
             if(p.Extension) {Extension(p);return;}
             if(!l.ArmWriter(Self)) return;
             if(p.op!=null && p.op!="type_text") {
-                if(!Dispatch(p)) l.Halt(F.SendFailed);
+                if(!Dispatch(p) && !l.Halted) l.Halt(F.SendFailed);
                 return;
             }
             if(!p.pulse) {
-                if(!TypeText(p)) l.Halt(F.SendFailed);
+                if(!TypeText(p) && !l.Halted) l.Halt(readback?F.VALUE_MISMATCH:F.SendFailed);
                 return;
             }
             for(int i=0;i<120;i++) {
@@ -733,15 +926,20 @@ internal sealed class Input : NativeWindow {
                 }
                 if(!l.Release()) {l.Halt(F.SendFailed);break;}
             }
-        } catch(InvalidOperationException e) {l.Halt(ProbeFault(e));}
+        } catch(InvalidOperationException e) {l.Halt(Ledger.NativeFault(e));}
         catch {l.Halt(F.Unavailable);}
         finally {
+            if(!l.Halted && l[Ledger.Downs]>l[Ledger.Ups]) l.At(Ledger.Stage.up);
             if(!l.Release()) l.Halt(F.SendFailed);
+            if(!l.Halted) l.At(Ledger.Stage.verify);
             PostMessage(Handle,Quit,IntPtr.Zero,IntPtr.Zero);
         }
     }
     internal static void Validate(Permit p) {
         var ip=p as InputPermit;
+        if(p.surface!=null && (!Wire.Lines || p.pulse || (ip!=null && ip.sequence_identity!=null) ||
+           (p.op!="mouse" && p.op!="hotkey" && p.op!="key_hold" && p.op!="type_text")))
+            throw new InvalidOperationException("REQUEST");
         int holdBefore=0, holdAfter=0;
         if(ip!=null) {
             if(ip._holdBeforeSet) {
@@ -787,10 +985,37 @@ internal sealed class Input : NativeWindow {
         } else if(p.op=="hotkey") {
             var used=new HashSet<int>();
             if(p.keys==null || p.keys.Length<1 || p.keys.Length>8) throw new InvalidOperationException("KEYS");
-            foreach(string key in p.keys) if(!used.Add(VirtualKey(key))) throw new InvalidOperationException("KEYS");
+            var names=new List<string>();
+            foreach(string name in p.keys) {
+                var key=VirtualKey(name);
+                if(!used.Add(key.vk)) throw new InvalidOperationException("KEYS");
+                names.Add(key.name);
+            }
+            if(ip!=null && ip.sequence_identity!=null) {
+                string chord=String.Join("+",names);
+                if(String.IsNullOrEmpty(ip.sequence_identity) || !ip.input_stamp.HasValue ||
+                   (ip.ordinary_window!=null && !(ip.ordinary_window is bool)) ||
+                   !(ip.Ordinary?ordinaryChords:verifiedChords).Contains(chord) ||
+                   (!ip.Ordinary && chord=="Enter")!=(ip.expected_value!=null))
+                    throw new InvalidOperationException("MANUAL_ONLY");
+            } else if(ip!=null && (ip.ordinary_window!=null || ip.expected_value!=null || ip.input_stamp.HasValue))
+                throw new InvalidOperationException("REQUEST");
+            else if(ip!=null) ip.standaloneEnter=used.Contains(13);
         } else if(p.op=="key_hold") {
-            if(p.scancode<1 || p.scancode>127 || p.duration_ms<1 || p.duration_ms>5000)
+            if(ip==null || p.duration_ms<1 || p.duration_ms>5000)
                 throw new InvalidOperationException("HOLD_LIMIT");
+            if(ip.key!=InputPermit.Missing) {
+                if(ip.scancode!=InputPermit.Missing || ip.extended!=InputPermit.Missing)
+                    throw new InvalidOperationException("KEYS");
+                VirtualKey(ip.key as string,true);
+            } else {
+                // Legacy private callers omit a false flag. The public
+                // key_hold contract still requires both raw fields.
+                if(ip.extended==InputPermit.Missing) ip.extended=false;
+                if(!(ip.scancode is int) || !(ip.extended is bool) ||
+                   (int)ip.scancode<1 || (int)ip.scancode>127)
+                    throw new InvalidOperationException("HOLD_LIMIT");
+            }
         } else if(p.op=="mouse") {
             if(Array.IndexOf(new[]{"click","double_click","right_click","hover","drag","wheel"},p.action)<0 ||
                !p.x.HasValue || !p.y.HasValue || (p.action=="drag" && (!p.x2.HasValue || !p.y2.HasValue)) ||
@@ -822,6 +1047,66 @@ internal sealed class Input : NativeWindow {
             y=a.y+(int)(((long)b.y-a.y)*step/steps)
         };
     }
+    // Read-only discovery. An HWND is just a candidate; the coordinator keeps
+    // these private attestations, never accepts them from an action caller.
+    static void InspectSurfaces(InputPermit request) {
+        if(request.children==null || request.children.Length>64) throw new InvalidOperationException("REQUEST");
+        var t=Target.Bind(request.hwnd);
+        if(t.pid!=request.pid || t.started!=request.start_ticks) throw new InvalidOperationException("TARGET_CHANGED");
+        var surfaces=new List<Target.Surface>();
+        foreach(long child in request.children) {
+            try {surfaces.Add(t.BindSurface(child));}
+            catch(InvalidOperationException) {} // unavailable, private or changed; never grant it
+            catch(ArgumentException) {} // process retired
+            catch(System.ComponentModel.Win32Exception) {}
+        }
+        Wire.Send(new {ok=true,surfaces});
+    }
+    static void CheckSurfacePrivacy(Target t,Target.Surface surface) {
+        BoundTree.CheckMask(t.Handle,20);
+        BoundTree.CheckMask(new IntPtr(t.focus),20);
+        BoundTree.CheckMask(surface.Leaf,20);
+        // Probe only password metadata, outside the lease. Never walk or read
+        // a foreign UIA subtree, even when the focused HWND is the canvas.
+        string error="FOCUS_UNKNOWN";
+        var probe=new Thread(()=>{
+            try {
+                var cache=BoundTree.Identity();
+                using(cache.Activate()) {
+                    var el=AutomationElement.FromHandle(surface.Leaf);
+                    if(el==null || el.Cached.ProcessId!=surface.child_pid ||
+                       (long)(uint)el.Cached.NativeWindowHandle!=surface.child_hwnd) return;
+                    BoundTree.CheckPassword(el);
+                    // Do not inspect the focus of an unrelated foreground root.
+                    if(Target.GetForegroundWindow()!=t.Handle) return;
+                    var focused=AutomationElement.FocusedElement;
+                    if(focused!=null) BoundTree.CheckPassword(focused);
+                }
+                error=null;
+            } catch(InvalidOperationException e) {error=Wire.ErrorCode(e);}
+            catch {}
+        }) {IsBackground=true};
+        probe.SetApartmentState(ApartmentState.MTA);
+        WaitForProbe(probe,null,Wire.Now+Wire.Ms(1000));
+        if(error!=null) throw new InvalidOperationException(error);
+    }
+    static void CheckCapabilities(Permit p,ref Target.Capabilities caps) {
+        if(p.op!="mouse" && p.op!="hotkey" && p.op!="key_hold" && p.op!="type_text") return;
+        Target.Point? point=null;
+        if(p.op=="mouse") point=p.target.Position(p.x.Value,p.y.Value,p.coord_space);
+        caps=p.target.Assess(p.surface,point);
+        if(p.surface==null) return; // retain the local Ready/Hit and provider checks
+        var s=p.surface;
+        if(caps.hit==false) throw new InvalidOperationException("OCCLUDED");
+        if(!caps.focus) {
+            if(p.op!="mouse" || p.action!="click" || (p.button!=null && p.button!="left"))
+                throw new InvalidOperationException("FOCUS_UNKNOWN");
+            s.focus_only=true;
+        }
+        CheckSurfacePrivacy(p.target,s);
+        if(p.op=="type_text" && !caps.verifiable_edit)
+            throw new InvalidOperationException("READBACK_UNAVAILABLE");
+    }
     static void Prepare(Permit p) {
         if(p.pulse || p.op==null || String.IsNullOrWhiteSpace(p.sid) || String.IsNullOrWhiteSpace(p.op_id))
             throw new InvalidOperationException("REQUEST");
@@ -834,7 +1119,15 @@ internal sealed class Input : NativeWindow {
         if(p.deadline_ms<=now) throw new InvalidOperationException("DEADLINE");
         var original=p.target;
         bool activating=p.op=="activate_window";
-        p.target=p.op=="mouse"?BindMouse(p):activating?Target.BindActivation(p.hwnd):Target.Bind(p.hwnd);
+        p.target=p.op=="mouse" && p.surface==null?BindMouse(p):activating?Target.BindActivation(p.hwnd):Target.Bind(p.hwnd);
+        if(p.surface!=null) {
+            var expected=p.surface;
+            var live=p.target.BindSurface(expected.child_hwnd);
+            if(live.child_pid!=expected.child_pid || live.child_start_ticks!=expected.child_start_ticks ||
+               live.geometry_rev!=expected.geometry_rev)
+                throw new InvalidOperationException("TARGET_CHANGED");
+            p.surface=live;
+        }
         if(p.Extension) {
             original.Verify(activation:activating);
             if(original.identity!=p.target.identity) throw new InvalidOperationException("TARGET_CHANGED");
@@ -867,7 +1160,7 @@ internal sealed class Input : NativeWindow {
         var g=resident;
         timing["guard_take"]=Elapsed(start);
         Wire.Write(g.Input,new {p.v,p.instance,p.input_pid,p.epoch,p.nonce,p.parent,p.deadline_ms,
-            p.target,p.previous,p.op,p.action,p.expected_target});
+            p.target,p.previous,p.op,p.action,p.expected_target,p.surface});
         var ready=Wire.Receive<Dictionary<string,object>>(g.Output);
         if(!(bool)ready["ok"]) throw new InvalidOperationException(Convert.ToString(ready["code"]));
         if((int)ready["pid"]!=g.Id || !Matches(ready,p)) throw new InvalidOperationException("PEER");
@@ -920,16 +1213,28 @@ internal sealed class Input : NativeWindow {
         EventWaitHandle pending=null;
         Ledger ledger=null;
         bool secret=false,started=false,raised=false;
+        Target.Capabilities caps=null;
+        string stage="resolve";
+        Permit p=null;
         var timing=new Dictionary<string,object>();
         try {
             if(Wire.Lines) pending=new EventWaitHandle(false,EventResetMode.ManualReset,Ledger.StopName);
-            var p=request??(Wire.Lines?(Permit)Wire.Command<InputPermit>():Wire.Read<InputPermit>());
+            p=request??(Wire.Lines?(Permit)Wire.Command<InputPermit>():Wire.Read<InputPermit>());
+            if(Wire.Lines && p.op=="inspect_surfaces") {InspectSurfaces((InputPermit)p);return;}
             secret=p.op=="fill_credential";
             if(!Wire.Lines && p.op!=null) throw new InvalidOperationException("PRIVATE_MODE");
             Validate(p);
             if(Wire.Lines) {
                 Prepare(p);
+                stage="focus";
+                CheckCapabilities(p,ref caps);
+                if(p.op=="key_hold") {
+                    var local=(InputPermit)p;
+                    local.layout=Layout(p);
+                    local.hold=ResolveHold(local,local.layout);
+                }
                 if(p.op=="type_text") CheckTextFocus(p.target);
+                stage="arm";
                 g=StartGuard(p,timing);
             }
             raised=Timing.timeBeginPeriod(1)==0;
@@ -939,7 +1244,7 @@ internal sealed class Input : NativeWindow {
                 // probe immediately rather than letting its lease time out.
                 try {CheckTextFocus(p.target);}
                 catch(InvalidOperationException e) {
-                    ledger.Halt(ProbeFault(e));
+                    ledger.Halt(Ledger.NativeFault(e));
                     Wire.Send(ledger.Report());
                     return;
                 }
@@ -978,7 +1283,17 @@ internal sealed class Input : NativeWindow {
                         var stamp=new LastInput {size=8};
                         if(GetLastInputInfo(ref stamp)) result["input_stamp"]=stamp.time;
                     }
+                    if(caps!=null) {
+                        if(input.readback && input.verifiedUnits>0) caps.verifiable_edit=true;
+                        result["capabilities"]=caps;
+                    }
+                    if(p.surface!=null && p.surface.focus_only) {
+                        result["focus_only"]=true;
+                        result["focus_acquired"]=ledger[Ledger.FocusSeen]!=0;
+                    }
                     if(input.readback) result["verified_utf16"]=input.verifiedUnits;
+                    if(p.op=="type_text") result["text_state"]=Convert.ToInt64(result["sent"])==0?"not_sent":
+                        input.readback && input.verifiedUnits==p.text.Length?"verified":"dispatched_unverified";
                     result["op_id"]=p.op_id;
                     result["confirmation"]=input.confirmation;
                     result["timing_ms"]=timing;
@@ -1006,8 +1321,16 @@ internal sealed class Input : NativeWindow {
         } catch(Exception e) {
             CloseGuard();
             if(secret) Wire.Send(Redacted(false,null));
+            // An occupied guard never granted this lease. Preserve the legacy
+            // bridge's compact BUSY reply; service and surface clients receive
+            // the full phase/counter report, including all pre-arm zeroes.
+            else if(Wire.Lines && !started && stage=="arm" && Wire.ErrorCode(e)=="BUSY" &&
+                    !p.Extension && p.surface==null && !((InputPermit)p).guard_report)
+                Wire.Send(new {ok=false,code="BUSY",effect="none",cleared=true});
             else if(Wire.Lines && !started)
-                Wire.Send(new {ok=false,code=Wire.ErrorCode(e),effect="none",cleared=true});
+                Wire.Send(new {ok=false,code=Wire.ErrorCode(e),effect="none",cleared=true,stage,
+                    sent=0,downs=0,ups=0,release=0,release_error=0,capabilities=caps,
+                    text_state=p!=null && p.op=="type_text"?"not_sent":null});
             else Wire.Error(e);
         } finally {
             if(raised) Timing.timeEndPeriod(1);

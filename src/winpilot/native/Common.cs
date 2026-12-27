@@ -216,7 +216,187 @@ internal class Target {
             throw new InvalidOperationException("COORDINATE");
         return new Point{x=client.x+(int)Math.Round(x),y=client.y+(int)Math.Round(y)};
     }
-    internal bool Hit(Point p,bool cursor) {
+    // Only the coordinator sees these stamps. They are not UIA targets. The path
+    // runs from the exact hit HWND through real WS_CHILD links to this root.
+    [DllImport("user32")] static extern IntPtr GetParent(IntPtr w);
+    [DllImport("user32")] static extern IntPtr GetThreadDesktop(int tid);
+    [DllImport("kernel32")] static extern int GetCurrentThreadId();
+    [DllImport("user32",CharSet=CharSet.Unicode)]
+    static extern bool GetUserObjectInformation(IntPtr obj,int index,StringBuilder name,int bytes,out int needed);
+    internal sealed class Layer {
+        public long hwnd {get;set;}
+        public int pid {get;set;}
+        public int tid {get;set;}
+        public uint dpi {get;set;}
+        public int editFlags {get;set;}
+        public Rect client {get;set;}
+        public Rect bounds {get;set;}
+    }
+    internal sealed class Surface {
+        public long child_hwnd {get;set;}
+        public int child_pid {get;set;}
+        public long child_start_ticks {get;set;}
+        public Layer[] parent_chain {get;set;}
+        public string geometry_rev {get;set;}
+        public string desktop {get;set;}
+        public int[] rect {get;set;}
+        public bool focus_only {get;set;}
+        public long initial_focus {get;set;}
+        internal IntPtr Leaf {get {return new IntPtr(child_hwnd);}}
+    }
+    internal sealed class Capabilities {
+        public bool? hit {get;set;}
+        public bool focus {get;set;}
+        public bool verifiable_edit {get;set;}
+    }
+    static string DesktopName(IntPtr handle) {
+        int needed;
+        var name=new StringBuilder(256);
+        if(handle==IntPtr.Zero || !GetUserObjectInformation(handle,2,name,512,out needed) || name.Length==0)
+            throw new InvalidOperationException("DESKTOP");
+        return name.ToString();
+    }
+    static string InputDesktop() {
+        var desk=OpenInputDesktop(0,false,1);
+        try {return DesktopName(desk);}
+        finally {if(desk!=IntPtr.Zero) CloseDesktop(desk);}
+    }
+    static bool ClientBox(IntPtr w,out Rect box) {
+        var pt=new Point();
+        if(!GetClientRect(w,out box) || !ClientToScreen(w,ref pt)) return false;
+        box.left+=pt.x;box.top+=pt.y;box.right+=pt.x;box.bottom+=pt.y;
+        return box.left<box.right && box.top<box.bottom;
+    }
+    // SessionId alone does not distinguish a different logon on the same desktop.
+    static long LogonId(int processId) {
+        var process=OpenProcess(0x1000,false,processId);
+        if(process==IntPtr.Zero) throw new InvalidOperationException("PROCESS_ACCESS");
+        IntPtr token;
+        try {
+            if(!OpenProcessToken(process,8,out token)) throw new InvalidOperationException("TOKEN_ACCESS");
+        } finally {CloseHandle(process);}
+        var stats=Marshal.AllocHGlobal(128);
+        try {
+            int needed;
+            // TOKEN_STATISTICS: TokenId followed by AuthenticationId (both LUIDs).
+            if(!GetTokenInformation(token,10,stats,128,out needed) || needed<16)
+                throw new InvalidOperationException("TOKEN_ACCESS");
+            return Marshal.ReadInt64(stats,8);
+        } finally {Marshal.FreeHGlobal(stats);CloseHandle(token);}
+    }
+    const int ChildStyle=0x40000000;
+    internal Surface BindSurface(long child) {
+        CheckPolicy();
+        var s=new Surface {child_hwnd=child,desktop=InputDesktop()};
+        if(child==0 || child==hwnd || GetAncestor(s.Leaf,2)!=Handle ||
+           s.desktop!=DesktopName(GetThreadDesktop(GetCurrentThreadId())))
+            throw new InvalidOperationException("TARGET_CHANGED");
+        var path=new List<Layer>();
+        var clip=Client;
+        for(var w=s.Leaf;;w=GetParent(w)) {
+            int owner;
+            int tid=GetWindowThreadProcessId(w,out owner);
+            Rect box,outer;
+            if(tid==0 || path.Count>=32 || !IsWindowVisible(w) || !IsWindowEnabled(w) ||
+               (w!=Handle && (GetWindowLong(w,-16)&ChildStyle)==0) ||
+               !ClientBox(w,out box) || !GetWindowRect(w,out outer) ||
+               DesktopName(GetThreadDesktop(tid))!=s.desktop)
+                throw new InvalidOperationException("TARGET_CHANGED");
+            clip[0]=Math.Max(clip[0],box.left);clip[1]=Math.Max(clip[1],box.top);
+            clip[2]=Math.Min(clip[2],box.right);clip[3]=Math.Min(clip[3],box.bottom);
+            var node=new Target {focus=w.ToInt64()};
+            int flags=node.HasEditStyles?GetWindowLong(w,-16)&RestrictedEditStyles:-1;
+            if(flags>=0 && (flags&Password)!=0) throw new InvalidOperationException("SENSITIVE");
+            path.Add(new Layer {hwnd=w.ToInt64(),pid=owner,tid=tid,dpi=GetDpiForWindow(w),
+                client=box,bounds=outer,editFlags=flags});
+            if(w==Handle) break;
+        }
+        s.child_pid=path[0].pid;
+        if(s.child_pid==pid || path[path.Count-1].pid!=pid || clip[0]>=clip[2] || clip[1]>=clip[3])
+            throw new InvalidOperationException("TARGET_CHANGED");
+        using(var proc=Process.GetProcessById(s.child_pid))
+        using(var self=Process.GetCurrentProcess()) {
+            long logon=LogonId(self.Id);
+            if(proc.SessionId!=self.SessionId || LogonId(pid)!=logon || LogonId(proc.Id)!=logon ||
+               Integrity(proc)>Integrity(self) ||
+               proc.ProcessName.StartsWith("WinPilot",StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("TARGET_DENIED");
+            var leaf=new Target {hwnd=child,pid=proc.Id,started=proc.StartTime.ToFileTimeUtc(),
+                focus=child,PathName=ImagePath(proc)};
+            leaf.CheckPolicy();
+            if(PasswordStyle) throw new InvalidOperationException("SENSITIVE");
+            leaf.VerifyFast();
+            s.child_start_ticks=leaf.started;
+        }
+        s.parent_chain=path.ToArray();
+        s.rect=new[]{clip[0]-client.x,clip[1]-client.y,clip[2]-client.x,clip[3]-client.y};
+        var stamp=new {hwnd,pid,started,s.child_start_ticks,s.parent_chain,s.desktop};
+        s.geometry_rev=Wire.Digest(Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(stamp)));
+        return s;
+    }
+    // The writer revalidates the pinned links. Never rediscover a child by
+    // coordinate, process relation or title when one of them changes.
+    static bool SameRect(Rect a,Rect b) {
+        return a.left==b.left && a.top==b.top && a.right==b.right && a.bottom==b.bottom;
+    }
+    void CheckSurface(Surface s) {
+        var chain=s.parent_chain;
+        for(int i=0;i<chain.Length;i++) {
+            var item=chain[i];
+            var w=new IntPtr(item.hwnd);
+            int owner;
+            Rect box,outer;
+            int style=GetWindowLong(w,-16);
+            if(item.editFlags>=0 && (style&Password)!=0) throw new InvalidOperationException("SENSITIVE");
+            if(GetWindowThreadProcessId(w,out owner)!=item.tid || owner!=item.pid ||
+               !IsWindowVisible(w) || !IsWindowEnabled(w) || GetDpiForWindow(w)!=item.dpi ||
+               !ClientBox(w,out box) || !SameRect(item.client,box) ||
+               !GetWindowRect(w,out outer) || !SameRect(item.bounds,outer) ||
+               (i+1<chain.Length && ((style&ChildStyle)==0 ||
+                                     GetParent(w).ToInt64()!=chain[i+1].hwnd)))
+                throw new InvalidOperationException("TARGET_CHANGED");
+        }
+        if(InputDesktop()!=s.desktop) throw new InvalidOperationException("DESKTOP");
+    }
+    void CheckQueue(Gui q,IntPtr leaf) {
+        if(q.active!=Handle || (q.flags&~1)!=0) throw new InvalidOperationException("FOCUS");
+        if(q.capture!=IntPtr.Zero && q.capture!=leaf) throw new InvalidOperationException("CAPTURE_CONFLICT");
+    }
+    internal long SurfaceFocus(Surface s,bool supervisor=false) {
+        // Keep supervision constant-cost: no desktop-name query, parent walk,
+        // process open, wait, message or provider call in the stop loop.
+        int owner;
+        if(GetAncestor(s.Leaf,2)!=Handle ||
+           GetWindowThreadProcessId(s.Leaf,out owner)!=s.parent_chain[0].tid || owner!=s.child_pid ||
+           !IsWindowVisible(s.Leaf) || !IsWindowEnabled(s.Leaf))
+            throw new InvalidOperationException("TARGET_CHANGED");
+        if(!supervisor) CheckSurface(s);
+        if(GetForegroundWindow()!=Handle || Minimized) throw new InvalidOperationException("FOCUS");
+        var front=Focus(0,foreground:true);
+        var root=Focus(s.parent_chain[s.parent_chain.Length-1].tid);
+        var leaf=Focus(s.parent_chain[0].tid);
+        CheckQueue(front,s.Leaf);
+        CheckQueue(root,s.Leaf);
+        CheckQueue(leaf,s.Leaf);
+        if(front.focus!=root.focus || front.focus!=leaf.focus || GetForegroundWindow()!=Handle ||
+           (front.focus!=IntPtr.Zero && GetAncestor(front.focus,2)!=Handle))
+            throw new InvalidOperationException("FOCUS_UNKNOWN");
+        return front.focus.ToInt64();
+    }
+    internal Capabilities Assess(Surface s,Point? point) {
+        var result=new Capabilities();
+        if(point.HasValue) result.hit=Hit(point.Value,false,s);
+        if(s!=null) {
+            s.initial_focus=SurfaceFocus(s);
+            result.focus=s.initial_focus==s.child_hwnd;
+            // Foreign HWNDs are never local readback authorities.
+        } else {
+            result.focus=Ready("hotkey");
+            result.verifiable_edit=result.focus && IsClassicEdit && Ready("type_text");
+        }
+        return result;
+    }
+    internal bool Hit(Point p,bool cursor,Surface surface=null) {
         Point actual;
         if(cursor) {
             if(!GetCursorPos(out actual) || Math.Abs(actual.x-p.x)>1 || Math.Abs(actual.y-p.y)>1) return false;
@@ -224,8 +404,13 @@ internal class Target {
         }
         var hit=WindowFromPoint(p);
         int owner;
-        return GetAncestor(hit,2)==Handle && GetWindowThreadProcessId(hit,out owner)!=0 &&
-            owner==pid && IsWindowEnabled(hit);
+        if(hit==IntPtr.Zero || !IsWindowVisible(hit) || !IsWindowEnabled(hit) ||
+           GetAncestor(hit,2)!=Handle || GetWindowThreadProcessId(hit,out owner)==0) return false;
+        if(surface==null) return owner==pid;
+        var r=surface.rect;
+        int x=p.x-client.x,y=p.y-client.y;
+        return hit==surface.Leaf && owner==surface.child_pid &&
+            x>=r[0] && y>=r[1] && x<r[2] && y<r[3];
     }
     const int Password=0x20,ReadOnly=0x800;
     const int RestrictedEditStyles=Password|ReadOnly;
@@ -388,9 +573,10 @@ internal class Target {
             return Marshal.ReadInt32(Marshal.ReadIntPtr(data),8);
         } finally { Marshal.FreeHGlobal(data); CloseHandle(token); }
     }
-    static Gui Focus(int tid) {
+    static Gui Focus(int tid,bool foreground=false) {
         var g=new Gui {size=Marshal.SizeOf(typeof(Gui))};
-        if (tid<=0 || !GetGUIThreadInfo(tid,ref g)) throw new InvalidOperationException("FOCUS_UNKNOWN");
+        if ((!foreground && tid<=0) || !GetGUIThreadInfo(tid,ref g))
+            throw new InvalidOperationException("FOCUS_UNKNOWN");
         return g;
     }
     internal static Target Bind(long handle,bool listing=false) {
@@ -480,12 +666,13 @@ internal class Target {
         if (desk==IntPtr.Zero) return false;
         CloseDesktop(desk);
         var g=Focus(tid);
-        var field=EffectiveFocus(g,Handle);
+        if(g.focus==IntPtr.Zero) return false;
+        var field=g.focus;
         if ((op!="mouse" && field.ToInt64()!=focus) || GetAncestor(field,2)!=Handle || (g.flags & ~1)!=0 ||
             GetWindowThreadProcessId(field,out id)==0 || id!=pid || !IsWindowEnabled(field)) return false;
         if(g.capture!=IntPtr.Zero && GetAncestor(g.capture,2)!=Handle) return false;
         if(op=="uia_invoke" || op=="uia_set_value" || op=="browser_password" || op=="mouse" || op=="key_hold" || op=="hotkey")
-            return g.focus!=IntPtr.Zero;
+            return true;
         VerifyFast();
         // These style bits have unrelated meanings on non-edit windows.
         bool classic=HasEditStyles;

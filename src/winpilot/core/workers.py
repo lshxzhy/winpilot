@@ -1,7 +1,7 @@
 """Private ABI v2. No vault reader, password argument, shell, clipboard or raw worker replies."""
 
 import base64
-from contextlib import ExitStack, closing, suppress, nullcontext
+from contextlib import ExitStack, closing, contextmanager, suppress, nullcontext
 import ctypes
 from hashlib import sha256
 import json
@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from weakref import WeakKeyDictionary
 
 import pywintypes
 import win32api
@@ -30,8 +31,10 @@ from winpilot.core.frame_pool import pool as frame_pool
 from winpilot.core.endpoints import NS
 from winpilot.native import bridge
 
+HERE = bridge.HERE
 STOP_EVENT = rf"Local\winpilot-mcp.Stop.{ME[2]}.{ME[1]}"
 IDENTITY = ("hwnd", "pid", "start_ticks")
+FOCUS_POLICIES = ("auto_when_idle", "keep_background", "require_focused")
 PRE_SEND_CODES = {
     "LOCKED",
     "BUSY",
@@ -62,7 +65,7 @@ NATIVE_FAULT_CODES = {
 }
 _SHELL_CLASSES = {"WorkerW", "Progman", "Shell_TrayWnd"}
 _MANUAL_EXES = {"consent.exe", "credentialuibroker.exe"}
-# Courtesy guard for leaving the user's current foreground window only. This
+# Courtesy guard for automatic foreground switches only. This
 # must not become a keyword blacklist for binding, reading or inspecting a target.
 _NO_AUTO_FOCUS_TITLE = re.compile(
     r"(?:^|[-–—|])\s*(?:user account control|confirm payment|payment confirmation|payment verification code)\s*(?:$|[-–—|])",
@@ -126,12 +129,154 @@ def _button_timestamp(result):
     return 0
 
 
-def executable(part):
+def _build_id(manifest):
+    # MANIFEST v2 has no release id. Fingerprint the verified binary set,
+    # not the (unchanging) ABI version or an arbitrary manifest string.
+    hashes = manifest.get("sha256", {})
+    parts = [hashes.get(f"WinPilot{part}.exe") for part in ("Input", "Observe", "Watchdog")]
+    if not all(isinstance(h, str) and re.fullmatch("[0-9a-fA-F]{64}", h) for h in parts):
+        return "unknown"
+    return "sha256:" + sha256(bytes.fromhex("".join(parts))).hexdigest()
+
+
+_last_native_build = "unknown"
+_resident_builds = WeakKeyDictionary()
+_build_lock = threading.Lock()
+
+
+def native_build_id():
+    """Last dispatched native build. Verification alone is not a launch."""
+    return _last_native_build
+
+
+def _resident_build(process, build):
+    global _last_native_build
+    with _build_lock:
+        # Key by Popen lifetime, never by a recyclable PID or the mutable exe path.
+        if build is not None:
+            _resident_builds.setdefault(process, build)
+        _last_native_build = _resident_builds.get(process, "unknown")
+
+
+class _ManifestCapture:
+    """Observe verify() without caching a Watchdog check for a separate Input launch."""
+
+    def __init__(self):
+        self.manifest = None
+
+    def __contains__(self, key):
+        # Only worker() pairs a resolver and its transport via checked_dispatch().
+        return False
+
+    def __setitem__(self, key, value):
+        if key == HERE:
+            self.manifest = value
+
+
+@contextmanager
+def _capture_dispatch():
+    capture = _ManifestCapture()
+    token = bridge._dispatch.set(capture)
+    try:
+        yield capture
+    finally:
+        bridge._dispatch.reset(token)
+
+
+@contextmanager
+def _track_pool_start(part, startup):
+    pool = bridge._workers[part]
+    previous = pool.process
+    # A bridge extension may verify the watchdog and return before pool.call()
+    # resets the thread-local PID. Never attribute that refusal to an old call.
+    local = getattr(pool, "local", None)
+    if local is not None:
+        local.pid = None
+    try:
+        yield
+    finally:
+        # pid is dispatch-thread local. Never relabel a resident process
+        # with a newer on-disk manifest or a concurrent caller's restart.
+        current = pool.process
+        if current is not None and current.pid == getattr(pool, "pid", None):
+            if current is not previous:
+                _resident_build(current, startup.get("build"))
+            elif startup.get("build"):
+                _resident_build(current, None)
+
+
+def _confirmed_bridge_reply(part, result):
+    if isinstance(result, dict):
+        return result.get("ok") is True or result.get("verified") is True or result.get("sent") == 1
+    # modal_candidates returns (rows, unique). Empty rows also cover a failed
+    # Popen; nonempty rows prove a reply even when no candidate is unique.
+    return (
+        part == "Observe"
+        and isinstance(result, tuple)
+        and len(result) == 2
+        and isinstance(result[0], list)
+        and bool(result[0])
+    )
+
+
+def bridge_call(part, read, *args, frame=False, **kwargs):
+    """WGC, framed UIA and extension bridge calls bypass worker(). Track their launch check."""
+    global _last_native_build
+    if not hasattr(bridge, "_dispatch"):
+        return read(*args, **kwargs)
+    startup = {}
+    pooled = (
+        not frame
+        and os.getenv("WINPILOT_MCP_NATIVE_PERSISTENT") != "0"
+        and part in getattr(bridge, "_workers", {})
+    )
+    previous_child = frame_pool._child if frame else None
+    result = None
+    completed = False
+    with _capture_dispatch() as capture, _track_pool_start(part, startup) if pooled else nullcontext():
+        try:
+            result = read(*args, **kwargs)
+            completed = True
+            return result
+        finally:
+            # Publish the last independent check before _track_pool_start exits.
+            manifest = capture.manifest
+            if manifest:
+                startup["build"] = _build_id(manifest)
+            if frame:
+                child = frame_pool._child
+                if child is not None and (child is not previous_child or completed):
+                    _resident_build(child.proc, startup.get("build") if child is not previous_child else None)
+            elif not pooled and manifest and _confirmed_bridge_reply(part, result):
+                _last_native_build = startup["build"]
+
+
+def observe_call(read, *args, frame=False, **kwargs):
+    """WGC and framed UIA bypass worker(). Use their own single launch check."""
+    return bridge_call("Observe", read, *args, frame=frame, **kwargs)
+
+
+def capture_frame(*args, **options):
+    # A dead frame child may be replaced during a write-boundary proof too.
+    return observe_call(frame_pool.capture, *args, frame=True, **options)
+
+
+def executable(part, *, startup=None):
     if part not in ("Input", "Observe", "Watchdog"):
         raise ValueError("PART")
-    if bridge.verify()["version"] != PROTOCOL["native_v2"]["version"]:
+    name = f"WinPilot{part}.exe"
+    path = HERE / name
+    if part in ("Input", "Observe") and HERE == getattr(bridge, "HERE", None) and hasattr(bridge, "checked_dispatch"):
+        manifest = bridge.verify()
+    else:
+        manifest = json.loads((HERE / "MANIFEST.json").read_bytes(), object_pairs_hook=unique)
+        if path.is_symlink() or sha256(path.read_bytes()).hexdigest() != manifest["sha256"][name].lower():
+            raise ValueError("NATIVE_V2_REQUIRED")
+    if manifest["version"] != PROTOCOL["native_v2"]["version"]:
         raise ValueError("NATIVE_V2_REQUIRED")
-    return bridge.HERE / f"WinPilot{part}.exe"
+    if startup is not None:
+        startup["build"] = _build_id(manifest)
+    return path
 
 
 def _exchange(process, payload, permit, timeout, limit):
@@ -208,13 +353,11 @@ def _reap(process, timeout):
 
 
 def worker(part, *args, command=None, timeout=4, permit=None):
+    global _last_native_build
     listing = args == ("--list-windows",)
     # Only the single-reply CLI and JSON input packet share the pool protocol.
     observe = (
-        part == "Observe"
-        and command is None
-        and args
-        and args[0] in ("--list-windows", "--window-info", "--inspect")
+        part == "Observe" and command is None and args and args[0] in ("--list-windows", "--window-info", "--inspect")
     )
     write = (
         part == "Input"
@@ -223,18 +366,26 @@ def worker(part, *args, command=None, timeout=4, permit=None):
         and command.get("op") != CREDENTIAL
         and "confirm_token" not in command
     )
-    if (observe or write) and os.getenv("WINPILOT_MCP_NATIVE_PERSISTENT") != "0":
-        if write:
-            command = bridge.InputPacket(command)
-        return bridge.call_worker(
-            part, args=list(args) if args else None, body=command, timeout=timeout, authorize=permit
-        )
-    path = executable(part)
-    payload = (
-        None
-        if command is None
-        else (json.dumps(command, ensure_ascii=False, allow_nan=False) + "\n").encode()
+    call_worker = getattr(bridge, "call_worker", None)
+    pooled = (
+        (observe or write)
+        and os.getenv("WINPILOT_MCP_NATIVE_PERSISTENT") != "0"
+        and callable(call_worker)
+        and HERE == bridge.HERE
+        and hasattr(bridge, "checked_dispatch")
     )
+    startup = {"build": "unknown"}
+    with bridge.checked_dispatch() if pooled else nullcontext():
+        path = executable(part, startup=startup)
+        if pooled and path == HERE / f"WinPilot{part}.exe":
+            # A different executable must never be redirected into this pool.
+            if write:
+                command = bridge.InputPacket(command)
+            with _track_pool_start(part, startup):
+                return call_worker(
+                    part, args=list(args) if args else None, body=command, timeout=timeout, authorize=permit
+                )
+    payload = None if command is None else (json.dumps(command, ensure_ascii=False, allow_nan=False) + "\n").encode()
     if payload and len(payload) > 65536:
         raise ValueError("SIZE")
     # Popen.__exit__ also waits unconditionally. Own and bound cleanup here.
@@ -252,6 +403,8 @@ def worker(part, *args, command=None, timeout=4, permit=None):
         _terminate(result)
         raise
     finally:
+        # Publish only after Popen, and after any nested frame proof.
+        _last_native_build = startup["build"]
         result.stdout.close()
         if result.stdin:
             result.stdin.close()
@@ -380,9 +533,7 @@ def compact_target(native):
         cls = control.lower()
         flags = 0
         if cls == "edit" or cls.startswith("richedit") or ".edit." in cls or ".richedit" in cls:
-            flags = win32gui.GetWindowLong(focus, win32con.GWL_STYLE) & (
-                win32con.ES_PASSWORD | win32con.ES_READONLY
-            )
+            flags = win32gui.GetWindowLong(focus, win32con.GWL_STYLE) & (win32con.ES_PASSWORD | win32con.ES_READONLY)
     except (OSError, pywintypes.error):
         return None  # Use the normal bridge bind when Win32 metadata is unavailable.
     x, y, right, bottom = item["client"]
@@ -399,9 +550,7 @@ def compact_target(native):
     labels = (item["exe_path"], item["class_name"], control)
     if any(re.search(r"['<>&\x00-\x1f\u0085\u2028\u2029]", label) for label in labels):
         return None
-    stamp = dict(
-        target, path=labels[0], windowClass=labels[1], focus=focus, controlClass=control, editFlags=flags
-    )
+    stamp = dict(target, path=labels[0], windowClass=labels[1], focus=focus, controlClass=control, editFlags=flags)
     identity = sha256(json.dumps(stamp, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
     return dict(target, focus=focus, identity=identity)
 
@@ -489,6 +638,23 @@ def last_input():
     if not _USER32.GetLastInputInfo(ctypes.byref(info)):
         raise ValueError("HUMAN")
     return info.stamp
+
+
+def ordinary_window(native):
+    """Only a positively identified unowned, non-dialog root can use normal sequences."""
+    hwnd = native["hwnd"]
+    try:
+        cls = win32gui.GetClassName(hwnd)
+        return bool(
+            isinstance(cls, str)
+            and cls
+            and cls != "#32770"
+            and win32gui.IsWindowEnabled(hwnd)
+            and win32gui.GetWindow(hwnd, win32con.GW_OWNER) == 0
+            and not win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE) & win32con.WS_EX_DLGMODALFRAME
+        )
+    except (OSError, pywintypes.error):
+        return False
 
 
 def local_folder(path, target):
@@ -691,18 +857,53 @@ def minimized(hwnd):
     return bool(_USER32.IsIconic(ctypes.c_void_p(hwnd)))
 
 
-def check_activation(target):
+def _check_activation_idle():
     # GetLastInputInfo is conservative: synthetic events also delay activation.
     info = _LastInput(ctypes.sizeof(_LastInput), 0)
     if not _USER32.GetLastInputInfo(ctypes.byref(info)) or (tick() - info.stamp) % 2**32 < 3000:
         raise ValueError("HUMAN_ACTIVE_FOREGROUND")
+
+
+def check_activation(target):
+    _check_activation_idle()
     current = win32gui.GetForegroundWindow()
     if not current or bind_window(target["hwnd"]) != target:
         raise ValueError("TARGET_CHANGED")
     bind_window(current)  # same integrity, manual and sensitive application checks
+    # A fallback binding can take seconds, even without a foreground change.
+    _check_activation_idle()
 
 
-def check_pointer_target(target, xy):
+def surface_snapshot(target):
+    """Private candidates only. Native resolves every link; parent PID is not evidence."""
+    hwnd = target.get("hwnd")
+    if not hwnd or not _USER32.IsWindow(hwnd):
+        return []
+    children = []
+
+    def visit(child, _):
+        try:
+            if (
+                len(children) < 64
+                and win32gui.IsWindowVisible(child)
+                and win32process.GetWindowThreadProcessId(child)[1] != target["pid"]
+            ):
+                children.append(child)
+        except pywintypes.error:
+            pass  # destroyed while enumerating: no candidate
+        return True
+
+    win32gui.EnumChildWindows(hwnd, visit, None)
+    if not children:
+        return []
+    packet = {key: target[key] for key in IDENTITY}
+    result = worker("Input", command=dict(packet, op="inspect_surfaces", children=children))
+    if result.get("ok") is not True:
+        raise ValueError(normalize_native_code(result.get("code")))
+    return result["surfaces"]
+
+
+def check_pointer_target(target, xy, surface=None):
     hwnd = target["hwnd"]
     old_ctx = _USER32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
     if not old_ctx:
@@ -711,7 +912,9 @@ def check_pointer_target(target, xy):
         for point in xy:
             hit = win32gui.WindowFromPoint(point)
             if not hit or win32gui.GetAncestor(hit, win32con.GA_ROOT) != hwnd:
-                raise ValueError("TARGET_REGION_CHANGED")
+                raise BeforeSend("OCCLUDED" if surface else "TARGET_REGION_CHANGED")
+            if surface and hit != surface["child_hwnd"]:
+                raise BeforeSend("OCCLUDED")
         if win32gui.GetForegroundWindow() != hwnd:
             raise ValueError("WINDOW_NOT_FOCUSED")
     finally:
@@ -739,7 +942,7 @@ def inspect_window(target, args):
         if "max_depth" in args or ("regions" in args and "region" in args):
             raise ValueError("MODE")
         regions = [args["region"]] if "region" in args else args.get("regions")
-        obj = frame_pool.capture(target, regions, args.get("since_100ns", args.get("since", 0)))
+        obj = capture_frame(target, regions, args.get("since_100ns", args.get("since", 0)))
         if "regions" in args:
             for idx, part in enumerate(obj["regions"]):
                 annotate_image_meta(part, index=idx)
@@ -769,9 +972,7 @@ def inspect_diagnostic(target, args):
             flags.extend(["--since", str(args["since"])])
     else:
         raise ValueError("MODE")
-    with (
-        tempfile.TemporaryDirectory(prefix="winpilot-mcp.frame-") if mode == "frame" else nullcontext()
-    ) as root:
+    with tempfile.TemporaryDirectory(prefix="winpilot-mcp.frame-") if mode == "frame" else nullcontext() as root:
         limits = PROTOCOL["frame"]["preview"]
         if args.get("mode") == "frame":
             frame = Path(root) / "region.preview"
@@ -803,9 +1004,7 @@ def inspect_diagnostic(target, args):
             "screen",
             "content_screen",
         )
-        out = {
-            k: obj[k] for k in (*IDENTITY, "dpi", "bounds", "client", "focused", *frame_fields) if k in obj
-        }
+        out = {k: obj[k] for k in (*IDENTITY, "dpi", "bounds", "client", "focused", *frame_fields) if k in obj}
         out["uia"] = [
             {k: n.get(k) for k in ("auto_id", "name", "control_type", "rect", "focused")}
             for n in obj.get("uia", [])[:150]
@@ -864,7 +1063,7 @@ def _refused_before_send(result, command):
     # A contradictory receipt never proves zero input or a safe release.
     if (
         result.get("ok") is not False
-        or any(result.get(k) for k in ("sent", "downs", "ups", "inflight", "release_error", "verification"))
+        or any(result.get(k) for k in ("sent", "downs", "ups", "inflight", "release", "release_error", "verification"))
         or any(
             result.get(k, True) is not True
             for k in ("cleared", "held_keys_empty", "in_flight_cleared", "verified", "keys_released")
@@ -936,6 +1135,44 @@ def _try_focus_window(hwnd):
     return False
 
 
+GUARD_FIELDS = (
+    "stage",
+    "sent",
+    "downs",
+    "ups",
+    "release",
+    "release_error",
+    "capabilities",
+    "focus_only",
+    "focus_acquired",
+    "text_state",
+    "first_reason",
+    "keys_released",
+)
+
+
+def _guard_meta(result):
+    """Do not project worker objects, HWNDs, nested provider data or free text."""
+    meta = {
+        k: result[k]
+        for k in ("sent", "downs", "ups", "release", "release_error")
+        if type(result.get(k)) is int and result[k] >= 0
+    }
+    if result.get("stage") in ("resolve", "focus", "arm", "down", "hold", "up", "verify"):
+        meta["stage"] = result["stage"]
+    for key in ("focus_only", "focus_acquired"):
+        if type(result.get(key)) is bool:
+            meta[key] = result[key]
+    caps = result.get("capabilities")
+    if isinstance(caps, dict):
+        meta["capabilities"] = {
+            k: caps[k]
+            for k in ("hit", "focus", "verifiable_edit")
+            if k in caps and (caps[k] is None or type(caps[k]) is bool)
+        }
+    return meta
+
+
 class ProtectedRefusal(BeforeSend):
     """Zero input does not make a native credential signal safe to observe."""
 
@@ -986,10 +1223,7 @@ class InputV2:
                 verified = win32event.WaitForSingleObject(ack, remaining) == win32event.WAIT_OBJECT_0
             else:
                 verified = bool(
-                    active
-                    and active.wait(max(0, deadline - time.monotonic()))
-                    and self.release_ack
-                    and self.cleared
+                    active and active.wait(max(0, deadline - time.monotonic())) and self.release_ack and self.cleared
                 )
             return dict(
                 ok=verified,
@@ -1000,13 +1234,56 @@ class InputV2:
                 release_error=0 if verified else -1,
             )
 
+    def _ensure_focus(self, target, command, policy, permit):
+        """Only the lease holder may switch. A sequence cannot reacquire lost focus."""
+        hwnd = target["hwnd"]
+        try:
+            current = win32gui.GetForegroundWindow()
+        except Exception:
+            current = 0
+        if current == hwnd:
+            return
+
+        def refuse(reason, stage="not_allowed", code="WINDOW_NOT_FOCUSED"):
+            self.last_meta.update(focus_stage=stage, stage_reason=reason)
+            raise BeforeSend(code)
+
+        if policy != "auto_when_idle":
+            refuse("sequence_identity" if "sequence_identity" in command else policy)
+        if not (_foreground_allows_auto_focus(current) and _foreground_allows_auto_focus(hwnd)):
+            refuse("protected_or_unknown_window")
+        permit()
+        try:
+            check_activation(target)
+        except ValueError as exc:
+            if str(exc) == "HUMAN_ACTIVE_FOREGROUND":
+                refuse("idle_not_confirmed", "human_active_foreground", str(exc))
+            raise
+        permit()
+        try:
+            unchanged = win32gui.GetForegroundWindow() == current
+        except Exception:
+            unchanged = False
+        if not unchanged:
+            refuse("foreground_changed")
+        if not _try_focus_window(hwnd):
+            refuse("foreground_not_acquired", "activate_failed")
+        self.last_meta.update(activated=True, focus_changed=True, reobserve=True, rebind=True)
+        permit()
+        if bind_window(hwnd) != target:
+            raise ValueError("TARGET_CHANGED")
+
     def send(self, target, command, permit, deadline):
         if NS:
             raise BeforeSend("TEST_NAMESPACE_NO_PHYSICAL_INPUT")
         pending = None
         dispatched = False
         self.last_code = ""
-        self.last_meta = {}
+        command = command.copy()
+        policy = command.pop("focus_policy", "auto_when_idle")
+        if command.get("op") == CREDENTIAL or "sequence_identity" in command:
+            policy = "require_focused"
+        self.last_meta = {"focus_policy": policy} if policy in FOCUS_POLICIES else {}
         was_cleared = self.cleared
         done = threading.Event()
 
@@ -1014,42 +1291,23 @@ class InputV2:
             nonlocal dispatched
             permit()
             guard = getattr(permit, "before_write", None)
+            # Only a fresh, matching point proof can re-authorize this action
+            # after a switch. Geometry alone (scaled previews) is not proof.
+            proved = guard() if guard else None
+            if self.last_meta.get("activated") and (command.get("op") != "mouse" or proved is not True):
+                raise BeforeSend("OBSERVE_REQUIRED")
             if guard:
-                guard()
                 permit()
             # From the first write attempt onward, even a partial send is uncertain.
             dispatched = True
             self.cleared = False
 
         try:
+            if policy not in FOCUS_POLICIES:
+                raise BeforeSend("ARGUMENTS")
             if bind_window(target["hwnd"]) != target:
                 raise ValueError("TARGET_CHANGED")
-            try:
-                current_fg = win32gui.GetForegroundWindow()
-            except Exception:
-                current_fg = 0
-            if current_fg != target["hwnd"]:
-                focused = False
-                allow_auto_focus = (
-                    command.get("op") != "fill_credential"
-                    and "sequence_identity" not in command
-                    and _foreground_allows_auto_focus(current_fg)
-                )
-                if allow_auto_focus:
-                    permit()
-                    # A user switch during the checks invalidates the foreground decision.
-                    try:
-                        unchanged = win32gui.GetForegroundWindow() == current_fg
-                    except Exception:
-                        unchanged = False
-                    focused = unchanged and _try_focus_window(target["hwnd"])
-                    if focused:
-                        permit()
-                        if bind_window(target["hwnd"]) != target:
-                            raise ValueError("TARGET_CHANGED")
-                if not focused:
-                    self.last_code = "WINDOW_NOT_FOCUSED"
-                    raise BeforeSend("WINDOW_NOT_FOCUSED")
+            self._ensure_focus(target, command, policy, permit)
             packet = command | {k: target[k] for k in IDENTITY}
             packet["deadline_ms"] = deadline
             # Keep the event alive even while Input is starting, before Watchdog is ready.
@@ -1058,15 +1316,17 @@ class InputV2:
             self.active = done
             permit()
             started = time.perf_counter()
-            result = worker(
-                "Input", command=packet, permit=before_write, timeout=max(0.01, (deadline - tick()) / 1000)
+            result = worker("Input", command=packet, permit=before_write, timeout=max(0.01, (deadline - tick()) / 1000))
+            first_reason = (
+                "OK"
+                if result.get("ok") is True and result.get("code") == "None"
+                else normalize_native_code(result.get("code"))
             )
-            first_reason = normalize_native_code(result.get("code"))
+            if command["op"] != CREDENTIAL:
+                self.last_meta.update(_guard_meta(result))
             button_time = _button_timestamp(result)
             stop_signalled = (
-                result.get("signalled") is True
-                or result.get("stop_signalled") is True
-                or first_reason == "STOP"
+                result.get("signalled") is True or result.get("stop_signalled") is True or first_reason == "STOP"
             )
             has_button = button_time > 0 or first_reason == "BUTTON"
             global_stop = has_button or stop_signalled
@@ -1079,16 +1339,20 @@ class InputV2:
             effective_code = "BUTTON" if has_button else ("STOP" if stop_signalled else first_reason)
             self.last_code = effective_code
             if _refused_before_send(result, command):
-                self.last_meta = {
-                    "first_reason": first_reason,
-                    "code": effective_code,
-                    "global_stop": global_stop,
-                    "stop_signalled": stop_signalled,
-                    "button_time": button_time,
-                    "manual_lock": manual_lock,
-                    "effect": "none",
-                    "keys_released": True,
-                }
+                self.last_meta.update(
+                    {
+                        "first_reason": first_reason,
+                        "code": effective_code,
+                        "global_stop": global_stop,
+                        "stop_signalled": stop_signalled,
+                        "button_time": button_time,
+                        "manual_lock": manual_lock,
+                        "effect": "none",
+                        "keys_released": True,
+                    }
+                )
+                if command["op"] == "type_text":
+                    self.last_meta["text_state"] = "not_sent"
                 if first_reason == "SENSITIVE":
                     raise ProtectedRefusal("SENSITIVE")
                 raise BeforeSend(effective_code)
@@ -1126,21 +1390,24 @@ class InputV2:
                 and result.get("ups") == 1
                 and (success or first_reason in {"FOCUS", "UNAVAILABLE", "INPUT_UNAVAILABLE"})
             )
-            self.last_meta = {
-                "first_reason": first_reason,
-                "code": effective_code,
-                "global_stop": global_stop,
-                "stop_signalled": stop_signalled,
-                "button_time": button_time,
-                "manual_lock": manual_lock,
-                "effect": "confirmed" if (success and self.cleared) else "possibly_written",
-                "confirmation": paired and result.get("confirmation") is True,
-                "paired": paired,
-                "keys_released": bool(self.cleared),
-            }
+            self.last_meta.update(
+                {
+                    "first_reason": first_reason,
+                    "code": effective_code,
+                    "global_stop": global_stop,
+                    "stop_signalled": stop_signalled,
+                    "button_time": button_time,
+                    "manual_lock": manual_lock,
+                    "effect": "confirmed" if (success and self.cleared) else "possibly_written",
+                    "confirmation": paired and result.get("confirmation") is True,
+                    "paired": paired,
+                    "keys_released": bool(self.cleared),
+                }
+            )
             if command["op"] == "type_text":
                 text = command["text"]
                 units = len(text.encode("utf-16-le")) // 2
+                self.last_meta["text_state"] = "dispatched_unverified"
                 if units > 128 or text.count("\n") >= 4:
                     verified = result.get("verified_utf16")
                     if type(verified) is not int or not 0 <= verified <= units:
@@ -1149,6 +1416,10 @@ class InputV2:
                     if verified != units:
                         self.last_meta["effect"] = "possibly_written"
                         success = False
+                    elif (
+                        success and self.cleared and result.get("text_state") == "verified" and "surface" not in command
+                    ):
+                        self.last_meta["text_state"] = "verified"
             if not credential and success and isinstance(result.get("timing_ms"), dict):
                 self.last_meta["timing_ms"] = write_metrics(result, started)["timing_ms"]
             if "sequence_identity" in command and type(result.get("input_stamp")) is int:
@@ -1158,16 +1429,38 @@ class InputV2:
                 raise ValueError("SENSITIVE")
             # No forwarding status strings, aliases, token, paths, value previews or stdout.
             return success and self.cleared
-        except BeforeSend:
-            # Undo before_write's provisional flag, not a prior release failure.
-            self.cleared = was_cleared
-            raise
         except Exception as exc:
-            if dispatched:
+            if isinstance(exc, BeforeSend):
+                # Undo before_write's provisional flag, not a prior release failure.
+                self.cleared = was_cleared
+            elif dispatched:
                 raise
-            if isinstance(exc, ValueError) and str(exc) == "SENSITIVE":
+            code = str(exc) if isinstance(exc, ValueError) else "INPUT_UNAVAILABLE"
+            self.last_code = code
+            if "surface" in command and not dispatched:
+                self.last_meta.update(
+                    stage="focus" if "focus_stage" in self.last_meta else "resolve",
+                    first_reason=normalize_native_code(code),
+                    sent=0,
+                    downs=0,
+                    ups=0,
+                    release=0,
+                    release_error=0,
+                    keys_released=was_cleared,
+                )
+                if command["op"] == "type_text":
+                    self.last_meta["text_state"] = "not_sent"
+            if code == "TARGET_REGION_CHANGED":
+                reason = "native_guard" if dispatched else "hit_test" if isinstance(exc, BeforeSend) else "frame"
+                self.last_meta.update(focus_stage="region_changed", stage_reason=reason)
+            elif code == "WINDOW_NOT_FOCUSED" and "focus_stage" not in self.last_meta:
+                stage = "focus_lost_after_activate" if self.last_meta.get("activated") else "not_allowed"
+                self.last_meta.update(focus_stage=stage, stage_reason="native_guard" if dispatched else "before_write")
+            if isinstance(exc, BeforeSend):
+                raise
+            if code == "SENSITIVE":
                 raise ProtectedRefusal("SENSITIVE") from exc
-            raise BeforeSend(str(exc) if isinstance(exc, ValueError) else "INPUT_UNAVAILABLE") from exc
+            raise BeforeSend(code) from exc
         finally:
             if pending is not None:
                 self.active = None

@@ -9,7 +9,9 @@ import sqlite3
 import threading
 import time
 from contextlib import asynccontextmanager, suppress
+from winpilot.contract import schema
 from winpilot.contract.content import IMAGES, annotate_image_meta, image_digest
+from winpilot.contract.keymap import KEYMAP, canonical_key_name
 from winpilot.core.arbiter import Arbiter, Busy
 from winpilot.core.endpoints import NS
 from winpilot.core.pipe import ME, peer_alive
@@ -25,6 +27,7 @@ import win32security
 
 from winpilot.contract.schema import (
     ContractError,
+    PROTOCOL,
     TARGET_CONSTRAINTS,
     BeforeSend,
     CREDENTIAL,
@@ -67,7 +70,17 @@ from winpilot.web.verify import Gap, digest, evidence
 from winpilot._version import __version__ as BUILD
 from winpilot.contract.schema import check_web
 
+CONTRACT_VERSION = PROTOCOL["v"]
 WEB_READ = ["table", "records.dom", "records.same_origin_get", "dataset_ref"]
+
+
+def _runtime_reply(result):
+    # The inventory has a closed data schema; protected reads require empty
+    # data. Use the same envelope metadata on every response path.
+    result.setdefault("meta", {}).update(
+        service_build=BUILD, contract_version=CONTRACT_VERSION, native_build_id=workers.native_build_id()
+    )
+    return result
 
 
 def probe(request):
@@ -84,21 +97,65 @@ def probe(request):
         native = True
     except (OSError, ValueError, KeyError, TypeError):
         native = False
-    return reply(
-        request,
-        verified="inventory",
-        data=dict(
-            build=BUILD,
-            web_read=WEB_READ,
-            browsers=browsers,
-            native=native,
-            surface="work",
-            isolation="ephemeral",
-            visible=True,
-        ),
+    return _runtime_reply(
+        reply(
+            request,
+            verified="inventory",
+            data=dict(
+                build=BUILD,
+                web_read=WEB_READ,
+                browsers=browsers,
+                native=native,
+                surface="work",
+                isolation="ephemeral",
+                visible=True,
+            ),
+        )
     )
 
 
+def _ordinary_window(s):
+    return (
+        s is not None
+        and s.target == "window"
+        and s.modal_parent is None
+        and s.native is not None
+        and workers.ordinary_window(s.native) is True
+    )
+
+
+def _unpack_request(f, session=None):
+    # The v1 shared schema is closed. Validate this window-only extension
+    # separately without relaxing validation of the envelope or any other key.
+    params = f.get("params")
+    if f.get("method") != "act" or not isinstance(params, dict):
+        return unpack(f)
+    params = params.copy()
+    policy = params.pop("focus_policy", None)
+    try:
+        a = unpack(f | {"params": params})
+    except ContractError:
+        # unpack has already checked the complete envelope (including reserved
+        # fields). Only its target-blind argument validator can raise ContractError.
+        # Revalidate the actual plan, never a placeholder or a client-supplied flag.
+        if params.get("steps") not in ("sequence", ["sequence"]) or session is None or session.target != "window":
+            raise
+        a = params | {k: f[k] for k in ("sid", "op_id", "rev", "rid") if f[k]}
+        schema.normalize("act", a)
+        schema.validate_for_target("act", a, "window", ordinary_window=_ordinary_window(session))
+    if "focus_policy" not in f["params"]:
+        return a
+    if policy not in workers.FOCUS_POLICIES or a["steps"][0] not in (
+        *WINDOW_ACTIONS,
+        *WINDOW_CONTROL_ACTIONS,
+        "sequence",
+        CREDENTIAL,
+    ):
+        raise ValueError("FOCUS_POLICY")
+    # Explicit defaults and locked credentials retain their original op_id digest.
+    if policy != "auto_when_idle" and a["steps"] != [CREDENTIAL]:
+        a["focus_policy"] = policy
+    return a
 def target_signature(tab, legacy):
     # Older adapters only return the snapshot signature.
     return tab.target_signature() if hasattr(type(tab), "target_signature") else legacy
@@ -136,11 +193,7 @@ def focus_stamp(observed):
 
 
 def window_change(s, observed):
-    if (
-        s.geometry
-        and {"client", "bounds", "dpi"} <= observed.keys()
-        and freshness.geometry(observed) != s.geometry
-    ):
+    if s.geometry and {"client", "bounds", "dpi"} <= observed.keys() and freshness.geometry(observed) != s.geometry:
         return "geometry"
     if s.focus_stamp and focus_stamp(observed) != s.focus_stamp:
         return "focus"
@@ -275,9 +328,7 @@ def _list_desktop_windows(*, process=None, title_contains=None, limit=_LIST_WIND
                 if not tid or pid <= 0:
                     continue
                 bounds = list(win32gui.GetWindowRect(hwnd))
-                if not workers._USER32.IsIconic(w) and (
-                    bounds[2] - bounds[0] <= 0 or bounds[3] - bounds[1] <= 0
-                ):
+                if not workers._USER32.IsIconic(w) and (bounds[2] - bounds[0] <= 0 or bounds[3] - bounds[1] <= 0):
                     continue
                 raw_title = win32gui.GetWindowText(hwnd) or ""
                 title = _truncate_window_title(raw_title)
@@ -295,10 +346,7 @@ def _list_desktop_windows(*, process=None, title_contains=None, limit=_LIST_WIND
                         continue
                     with suppress(pywintypes.error, OSError):
                         with closing(win32security.OpenProcessToken(proc, 8)) as token:
-                            if (
-                                win32security.GetTokenInformation(token, win32security.TokenSessionId)
-                                != ME[2]
-                            ):
+                            if win32security.GetTokenInformation(token, win32security.TokenSessionId) != ME[2]:
                                 continue
                 if proc_filter and proc_filter not in proc_name.casefold():
                     continue
@@ -352,6 +400,8 @@ class Session:
     exclusive: str = ""
     geometry: tuple = ()
     geometry_rev: int = 0
+    # surface_ref -> (observation token, geometry revision, private native stamp)
+    surfaces: dict = field(default_factory=dict)
     focus_stamp: str = ""
     view: str = ""
     frame_id: int = 0
@@ -445,6 +495,7 @@ class Service:
         self._native_verify_cache = None
         self._native_verify_inflight = {}
         self._pending_cleanup = []
+        self._guard_reports = {}  # bounded, redacted telemetry for status and exact op_id replay
         self.close_drained = None
         self._loop = None
         if self.native.bridge:
@@ -455,9 +506,7 @@ class Service:
         checkpoints_path = directory / "winpilot-mcp.checkpoints.db"
         if allow_disk and checkpoints_path.exists():
             if not checkpoints_path.is_file() or checkpoints_path.stat().st_size == 0:
-                raise sqlite3.DatabaseError(
-                    f"checkpoints db is invalid or empty (0 bytes): {checkpoints_path}"
-                )
+                raise sqlite3.DatabaseError(f"checkpoints db is invalid or empty (0 bytes): {checkpoints_path}")
         self.ledger = Ledger(checkpoints_path if allow_disk else ":memory:")
         self.lab = Lab(directory) if lab else None
         self.browser, self.direct = Browser(), Direct()
@@ -683,10 +732,7 @@ class Service:
     def _verified_release(stopped):
         # A bare signal, an idle editor or last_meta from a previous send is not proof.
         return (
-            all(
-                stopped.get(k) is True
-                for k in ("ok", "signalled", "verified", "in_flight_cleared", "held_keys_empty")
-            )
+            all(stopped.get(k) is True for k in ("ok", "signalled", "verified", "in_flight_cleared", "held_keys_empty"))
             and stopped.get("release_error") == 0
             and not stopped.get("inflight")
             and stopped.get("keys_released", True) is True
@@ -703,9 +749,7 @@ class Service:
             cls = "unknown"
             if hwnd:
                 op = digest(f["op_id"]) if f["op_id"] else None
-                self._frozen_window = _FrozenWindow(
-                    hwnd, s.book, s.source, op, candidate, stage == "credential"
-                )
+                self._frozen_window = _FrozenWindow(hwnd, s.book, s.source, op, candidate, stage == "credential")
                 # Class names are application-controlled. Never echo arbitrary strings.
                 try:
                     name = win32gui.GetClassName(candidate or hwnd)
@@ -760,8 +804,10 @@ class Service:
         self.native.stop()
         self.cancel_writers()
 
-    def accept(self, f, urgent):
-        a = unpack(f)
+    def accept(self, f, urgent, *, peer=None):
+        sid = f.get("sid")
+        session = self.sessions.get(sid) if f.get("method") == "act" and isinstance(sid, str) else None
+        a = _unpack_request(f, session if session and session.peer == peer else None)
         if urgent != (f["method"] == "stop") or f["seq"] != 1 or f["epoch"] != 0:
             raise ValueError("CHANNEL")
         with self.rid_lock:
@@ -776,8 +822,8 @@ class Service:
     @staticmethod
     def invalid(f):
         rid = f.get("rid")
-        return reply(
-            {"rid": rid} if isinstance(rid, str) and len(rid) <= 64 else {}, "cancelled", "INVALID_FRAME"
+        return _runtime_reply(
+            reply({"rid": rid} if isinstance(rid, str) and len(rid) <= 64 else {}, "cancelled", "INVALID_FRAME")
         )
 
     def stop_now(self, f, loop=None):
@@ -853,9 +899,7 @@ class Service:
                 for task in active:
                     task.add_done_callback(drained)
 
-        if loop and (
-            self.gate.readers or self.writers or self.sessions or self.arbiter.queue or self.native.reads
-        ):
+        if loop and (self.gate.readers or self.writers or self.sessions or self.arbiter.queue or self.native.reads):
             loop.call_soon_threadsafe(interrupt)
         elif loop:
             acknowledge("web")
@@ -947,10 +991,15 @@ class Service:
                 loop.call_soon_threadsafe(answer.set_result, result)
 
             threading.Thread(target=urgent, daemon=True).start()
-            return await asyncio.shield(answer)
+            result = await asyncio.shield(answer)
+            return _runtime_reply(result) if result["status"] != "done" else result
         try:
-            a = self.accept(f, False)
+            a = self.accept(f, False, peer=peer)
             method = f["method"]
+        except ContractError as exc:
+            if exc.rule in {"key_hold.unrepresentable", "hotkey.unrepresentable"}:
+                return _runtime_reply(reply(f, "cancelled", "NOT_SUPPORTED", data=exc.to_dict()))
+            return self.invalid(f)
         except (ValueError, TypeError, KeyError):
             return self.invalid(f)
         session = self.sessions.get(f["sid"])
@@ -962,7 +1011,7 @@ class Service:
                 and (method in ("observe", "extract") or a.get("op") == "status" and "ticket" not in a)
             )
         ):
-            return reply(f, "cancelled", "NO_SESSION")
+            return _runtime_reply(reply(f, "cancelled", "NO_SESSION"))
         if peer and not NS:
             # Legacy MCP wrappers retain the launch directory for their
             # lifetime. Keep the current endpoint even after session.close.
@@ -976,9 +1025,38 @@ class Service:
         finally:
             self.channels.pop(task, None)
         data = result["data"]
+        if method == "act" and (a["steps"] == [CREDENTIAL] or session and session.target == "window"):
+            policy = (
+                "require_focused"
+                if a["steps"][0] in (CREDENTIAL, "sequence")
+                else a.get("focus_policy", "auto_when_idle")
+            )
+            # Also cover explicit activation, native refusals and refreshed frame replies.
+            if result["code"] == "HUMAN_ACTIVE_FOREGROUND":
+                data.update(focus_stage="human_active_foreground", stage_reason="idle_not_confirmed")
+            elif result["code"] == "ACTIVATION_FAILED":
+                data.update(focus_stage="activate_failed", stage_reason="foreground_not_acquired")
+            elif result["code"] == "TARGET_REGION_CHANGED":
+                data.setdefault("focus_stage", "region_changed")
+                data.setdefault("stage_reason", "frame_or_hit_test")
+            elif result["code"] == "WINDOW_NOT_FOCUSED":
+                data.setdefault("focus_stage", "not_allowed")
+                data.setdefault("stage_reason", policy)
+            if (
+                result["status"] == "done"
+                or "focus_stage" in data
+                or data.get("activated")
+                or a["steps"] == [CREDENTIAL]
+            ):
+                data["focus_policy"] = policy
         if result["code"] == "WINDOW_NOT_FOCUSED":
             # CLI enrich_reply preserves the service hint via setdefault.
-            data.update(hint="Check session state.", retryable=False)
+            hint = (
+                "Kept window in background as requested; observation can continue without sending input."
+                if data.get("focus_policy") == "keep_background"
+                else "Target window is not focused; bring it to foreground and re-observe."
+            )
+            data.update(hint=hint, retryable=False)
         # Hot-frame and credential reads return zero payload, even diagnostics.
         # Freeze metadata remains available through status.
         empty_read = method == "observe" and (
@@ -986,6 +1064,8 @@ class Service:
             and (session.target == "native_editor" or session.dynamic and a.get("mode") == "frame")
             or (self.sensitive_meta or {}).get("reason_tag") == "credential"
         )
+        if op in ("status", "probe") or method == "act" or result["status"] != "done":
+            _runtime_reply(result)
         if (
             not empty_read
             and self.gate.frozen
@@ -1049,9 +1129,7 @@ class Service:
                 data["pending_count"] = self.ledger.pending_count()
             data["budget"] = self.budget.summary(f["sid"])
         if method in ("observe", "extract") and result["status"] == "done" and session:
-            result["content_source"] = (
-                "external_readonly" if session.target == "window" else "untrusted_remote"
-            )
+            result["content_source"] = "external_readonly" if session.target == "window" else "untrusted_remote"
         if method == "act":
             outcome = result["data"]
             if "observation" in outcome and session and session.target == "window":
@@ -1064,9 +1142,14 @@ class Service:
                 if result["effect"] == "confirmed"
                 else "not_sent",
             )
-            outcome.setdefault(
-                "business_result", "none" if outcome["transport_state"] == "not_sent" else "unknown"
-            )
+            outcome.setdefault("business_result", "none" if outcome["transport_state"] == "not_sent" else "unknown")
+            if (
+                session
+                and session.target == "window"
+                and a["steps"] == ["type_text"]
+                and outcome["transport_state"] == "not_sent"
+            ):
+                outcome.setdefault("text_state", "not_sent")
         self.budget.record(method, a, result, saved, volatile=not self.disk_allowed(a, session))
         if op == "status":
             data["budget"] = self.budget.summary(f["sid"])
@@ -1083,6 +1166,8 @@ class Service:
             async with asyncio.timeout((f["deadline_ms"] - tick()) / 1000):
                 if method == "act":
                     if bound:
+                        if "focus_policy" in a and bound.target != "window":
+                            raise ValueError("ACT")
                         check_mutation(bound.mutation_policy, a["steps"], self.disk_allowed(a, bound))
                         check_source(bound.content_source, a.get("content_source", "local_verified"))
                         if (bound.dynamic) and a["steps"] == [CREDENTIAL]:
@@ -1163,7 +1248,10 @@ class Service:
                                     or not self.can_refresh_frame()
                                 ):
                                     raise
-                                return await self.refreshed_refusal(f, s, str(exc))
+                                out = await self.refreshed_refusal(f, s, str(exc))
+                                if getattr(exc, "_stage_reason", None):
+                                    out["data"]["stage_reason"] = exc._stage_reason
+                                return out
                         return await self.act(f, a, s)
         except Busy as exc:
             return reply(f, "cancelled", "BUSY", data=exc.data)
@@ -1173,9 +1261,7 @@ class Service:
             return reply(f, "needs_user_action", exc.code, reason=exc.step, user_steps=[exc.step])
         except (TimeoutError, asyncio.CancelledError, httpx.HTTPError) as exc:
             if isinstance(exc, TimeoutError) and method == "extract" and a.get("mode") == "screenshot":
-                return reply(
-                    f, "cancelled", "SCREENSHOT_TIMEOUT", reason="Request stopped; check session status."
-                )
+                return reply(f, "cancelled", "SCREENSHOT_TIMEOUT", reason="Request stopped; check session status.")
             if isinstance(exc, TimeoutError) and a.get("steps") == ["wait_network_idle"]:
                 return reply(f, "cancelled", "WAIT_TIMEOUT")
             return reply(f, "cancelled", type(exc).__name__)
@@ -1293,13 +1379,7 @@ class Service:
                     pass  # still frozen, no ACK
                 if not self.native.input.cleared and not self.native.input.active:
                     self.halt()
-            if (
-                code == "SENSITIVE"
-                and method == "act"
-                and bound
-                and f["op_id"]
-                and a["steps"] != ["wait_network_idle"]
-            ):
+            if code == "SENSITIVE" and method == "act" and bound and f["op_id"] and a["steps"] != ["wait_network_idle"]:
                 # The gate may freeze before dispatch or after a real send.
                 # Only recover the exact request, never a bare operation id.
                 try:
@@ -1364,7 +1444,8 @@ class Service:
             if code == "LEASE_REVOKED":
                 ctrl = self._control_state(f["sid"])
                 return reply(f, "cancelled", code, data=ctrl, reason="Request stopped; check session status.")
-            return reply(f, "cancelled", code if code.isidentifier() and code.isupper() else "INVALID")
+            extra = {"stage_reason": exc._stage_reason} if getattr(exc, "_stage_reason", None) else None
+            return reply(f, "cancelled", code if code.isidentifier() and code.isupper() else "INVALID", data=extra)
         except Exception as exc:
             return reply(f, "cancelled", type(exc).__name__)
         finally:
@@ -1551,7 +1632,8 @@ class Service:
         hwnd = s.native["hwnd"]
         if workers.bind_window(hwnd) != s.native:
             raise ValueError("TARGET_CHANGED")
-        bound = self.native.bridge.bind_activation(hwnd) if restore else self.native.bridge.bind(hwnd)
+        bind = self.native.bridge.bind_activation if restore else self.native.bridge.bind
+        bound = workers.observe_call(bind, hwnd)
         if bound.get("ok") is not True:
             code = error_code(bound)
             raise ValueError("NOT_SUPPORTED" if code in {"WINDOW_UNAVAILABLE", "BIND_FAILED"} else code)
@@ -1593,9 +1675,7 @@ class Service:
         focus = page.get("focused_element") or {}
         s.focused_edit_ref = (
             focus.get("uia_ref")
-            if focus.get("role") == "ControlType.Edit"
-            and focus.get("enabled") is True
-            and focus.get("focused", True)
+            if focus.get("role") == "ControlType.Edit" and focus.get("enabled") is True and focus.get("focused", True)
             else None
         )
         if s.modal_parent:
@@ -1620,7 +1700,7 @@ class Service:
     async def read_uia_page(self, target, options):
         bridge = self.native.bridge
         read = bridge.uia_query if options.keys() & set(UIA_VIEW_FIELDS) else bridge.uia_page
-        page = await self.native.run(lambda: read(target, **options))
+        page = await self.native.run(lambda: workers.observe_call(read, target, **options))
         if page.get("ok") is not True:
             raise ValueError(error_code(page))
         if not isinstance(page.get("nodes"), list):
@@ -1651,12 +1731,7 @@ class Service:
                 raise
             return reply(f, "cancelled", code, data=dict(reobserve=True))
         self.stop_gate.check(f["deadline_ms"])
-        if (
-            not self.can_refresh_frame()
-            or not s.source_stamp
-            or old_stamp is not None
-            and s.source_stamp <= old_stamp
-        ):
+        if not self.can_refresh_frame() or not s.source_stamp or old_stamp is not None and s.source_stamp <= old_stamp:
             s.result = ""
             return reply(f, "cancelled", code, data=dict(reobserve=True))
         s.rev = max(old_rev + 1, s.rev)
@@ -1681,11 +1756,15 @@ class Service:
                 raise ValueError("WINDOW_UNAVAILABLE")
             s.restore_ref = ""
             s.result = ""
+            s.surfaces.clear()
             args = a | {"no_uia": True} if "regions" in a or (s.dynamic and s.exclusive) else a
             if not s.allow_disk:
                 args = args | {"allow_disk": False}
             started = tick()
             s.uia_refs = frozenset()
+            # Stamp before the capture: a replacement between the capture and
+            # dispatch must not inherit authority over the old pixels.
+            surfaces = await self.native.run(lambda: workers.surface_snapshot(s.native))
             deep = bool(a.keys() & {"uia_cursor", *UIA_FIELDS, *UIA_VIEW_FIELDS})
             if deep:
                 observed = await self.observe_uia(s, a)
@@ -1712,9 +1791,14 @@ class Service:
                 s.observation = {k: args[k] for k in fields if k in args}
             frame_times(observed)
             s.result = uid()
-            return reply(
-                f, verified="target", data=self._read_state(s, a) | s.freshness | dict(observation=observed)
-            )
+            data = self._read_state(s, a) | s.freshness | dict(observation=observed)
+            if surfaces:
+                s.surfaces = {uid(): (s.result, s.geometry_rev, surface) for surface in surfaces}
+                data["surfaces"] = [
+                    dict(surface_ref=token, client_rect=list(surface["rect"]), coord_space="client_physical")
+                    for token, (_, _, surface) in s.surfaces.items()
+                ]
+            return reply(f, verified="target", data=data)
         s.result = ""  # a failed refresh cannot authorize a later write
         await self._require_native()
         observed = await self.native.run(lambda: self.native.observe(s.native, a))
@@ -1866,17 +1950,9 @@ class Service:
             if owner:
                 if s and s.source != owner:
                     raise ValueError("NO_OPERATION")
-                if (
-                    op == "reconcile"
-                    and not self.gate.frozen
-                    and (row["receipt"] or "").startswith("navigation:")
-                ):
+                if op == "reconcile" and not self.gate.frozen and (row["receipt"] or "").startswith("navigation:"):
                     return self.receipt(f, row)
-                if (
-                    not s
-                    and row["receipt"]
-                    and not row["receipt"].startswith(("cancelled_not_sent:", "acknowledged:"))
-                ):
+                if not s and row["receipt"] and not row["receipt"].startswith(("cancelled_not_sent:", "acknowledged:")):
                     raise ValueError("NO_OPERATION")
             if op == "reconcile" and self.gate.frozen:
                 return await self._reconcile_sensitive(f, row, owner)
@@ -1888,9 +1964,7 @@ class Service:
                 return await self.reconcile(f, row)
             return self.receipt(f, row)
         if op == "status" and not f["sid"]:
-            return reply(
-                f, verified="budget", data=dict(active_sessions=await self._active_sessions_for_peer(peer))
-            )
+            return reply(f, verified="budget", data=dict(active_sessions=await self._active_sessions_for_peer(peer)))
         if not s:
             raise ValueError("NO_SESSION")
         if op == "close":
@@ -1981,9 +2055,7 @@ class Service:
                 raise
         # An action/observe snapshot must not create another dataset or switch its source.
         s.tab.mode = (
-            "dom_interactive"
-            if mode in ("records", "screenshot", "tabs", "diagnostics", "downloads")
-            else mode
+            "dom_interactive" if mode in ("records", "screenshot", "tabs", "diagnostics", "downloads") else mode
         )
         if isinstance(s.tab, Hybrid) and s.tab.tabs:
             s.book = digest(["web", s.tab.origin])
@@ -2010,9 +2082,7 @@ class Service:
                 paginate(data, a)
                 view = digest([mode, a.get("cursor", 0), a.get("limit"), data])
             else:
-                snapshot = data.get(
-                    "snapshot_id", data.get("snapshot_digest", data.get("snapshot_version", signature))
-                )
+                snapshot = data.get("snapshot_id", data.get("snapshot_digest", data.get("snapshot_version", signature)))
             version = (s.rev, mode, a.get("table_index", 0), snapshot, data.get("total"))
             if a.get("cursor") and s.page_version != version:
                 if not (s.page_version is None and a.get("since_rev") == s.rev):
@@ -2020,11 +2090,7 @@ class Service:
             s.page_version = version
             if mode == "dom_interactive" and data.get("next_cursor") is not None:
                 state["source_ref"] = s.source
-            if (
-                mode == "dom_interactive"
-                and isinstance(s.tab, Hybrid)
-                and isinstance(data.get("items"), list)
-            ):
+            if mode == "dom_interactive" and isinstance(s.tab, Hybrid) and isinstance(data.get("items"), list):
                 if not a.get("cursor"):
                     s.ref_targets.clear()
                 if data.get("dom_rev") is not None:
@@ -2177,9 +2243,7 @@ class Service:
         if not isinstance(observed, dict):
             return False
         parts = observed.get("regions", [observed])
-        return bool(parts) and all(
-            isinstance(part, dict) and any(part.get(key) for key in IMAGES) for part in parts
-        )
+        return bool(parts) and all(isinstance(part, dict) and any(part.get(key) for key in IMAGES) for part in parts)
 
     async def post_action_view(self, s, a, permit, *, rebind=False, sequence=False):
         # Invalidate the static view before the first await. Never re-use
@@ -2280,9 +2344,7 @@ class Service:
         out = dict(rev=s.rev, result_ref=s.result) | s.freshness
         if want_frame:
             changed = s.freshness.get("content_changed", "unknown")
-            frame_status = (
-                "changed" if changed is True else "unchanged_new_frame" if changed is False else "captured"
-            )
+            frame_status = "changed" if changed is True else "unchanged_new_frame" if changed is False else "captured"
             out.update(observation=observed, reobserve=False, changed=changed, frame_status=frame_status)
             if post_frame:
                 delta = freshness.region_delta(before, s.freshness, base, s.frame)
@@ -2329,13 +2391,11 @@ class Service:
             started = tick()
             try:
                 rows, unique = await self.native.run(
-                    lambda: self.native.bridge.modal_candidates(s.native, before)
+                    lambda: workers.observe_call(self.native.bridge.modal_candidates, s.native, before)
                 )
             except ValueError as exc:
                 if str(exc) == "SENSITIVE":
-                    raise _SensitiveAt(
-                        "modal_candidates", next(iter(added)) if len(added) == 1 else None
-                    ) from exc
+                    raise _SensitiveAt("modal_candidates", next(iter(added)) if len(added) == 1 else None) from exc
                 raise
             if rows:
                 result = self.require_rebind(s) | dict(modal_candidates=rows)
@@ -2381,9 +2441,7 @@ class Service:
                             session.uia_target = target
                             session.observation = dict(uia_query=dict(uia_view="focus"))
                             session.focused_edit_ref = ready.get("edit")
-                            session.uia_refs = frozenset(
-                                filter(None, (ready.get("edit"), ready.get("confirm")))
-                            )
+                            session.uia_refs = frozenset(filter(None, (ready.get("edit"), ready.get("confirm"))))
                             freshness.remember(session, {}, session.observation, started)
                             self.version(session, digest(ready))
                             result["modal_ready"] = dict(
@@ -2485,9 +2543,7 @@ class Service:
                 workers.check_activation(s.native)
 
         before = (
-            await asyncio.to_thread(workers.modal_before, s.native)
-            if step == "uia_invoke" and not s.dynamic
-            else None
+            await asyncio.to_thread(workers.modal_before, s.native) if step == "uia_invoke" and not s.dynamic else None
         )
         metrics = {}
         if s.dynamic and not restore:
@@ -2511,11 +2567,14 @@ class Service:
             deadline = min(f["deadline_ms"], tick() + 30000)
             start = time.perf_counter()
             result = await self.native.run(
-                lambda: send(target, **args, permit=permit, deadline_ms=deadline), writing=True
+                lambda: workers.bridge_call("Input", send, target, **args, permit=permit, deadline_ms=deadline),
+                writing=True,
             )
             if step == "uia_set_value":
                 metrics = workers.write_metrics(result, start)
             ok = self.control_status(result, step)
+            if activate and ok and result.get("activated") is True:
+                metrics["activated"] = True
             raw_code = error_code(result)
             code = workers.normalize_native_code(raw_code)
             explicit_refresh_code = isinstance(raw_code, str) and raw_code.lower() in {
@@ -2546,9 +2605,7 @@ class Service:
             )
             if ok or confirmed or invoked_refreshed:
                 permit()
-                view = await self.modal_view(
-                    s, a, permit, before, rebind=activate or not ok, confirmed=confirmed
-                )
+                view = await self.modal_view(s, a, permit, before, rebind=activate or not ok, confirmed=confirmed)
                 permit()
                 if (
                     ok
@@ -2608,6 +2665,12 @@ class Service:
         """One lease, one pending lock. Positions are one-based; no rollback or continuation."""
         if s.dynamic or s.exclusive:
             raise ValueError("NOT_SUPPORTED")
+        # Decide again under the foreground lease, before reserving or writing
+        # even the first step. A lost classification never widens a later step.
+        ordinary = _ordinary_window(s)
+        args = a.copy()
+        args.pop("focus_policy", None)
+        schema.validate_for_target("act", args, "window", ordinary_window=ordinary)
         plan = a["sequence"]
         op = intent[0]
         if old := self.reserve(s, a, *intent):
@@ -2619,7 +2682,7 @@ class Service:
         reason = child = stale_reason = None
         metrics = []
         view = dict(rev=s.rev, result_ref=s.result)
-        verified_focus = False
+        verified_path = None
         try:
             stamp = workers.last_input()
             prior = await asyncio.to_thread(workers.dialogs, s.native["hwnd"])
@@ -2637,6 +2700,8 @@ class Service:
                 self.native.bridge.check_watchdog()
                 freshness.check_age(s)
                 workers.sequence_guard(s.native, stamp, prior, s.modal_parent)
+                if ordinary and not _ordinary_window(s):
+                    raise ValueError("TARGET_CHANGED")
 
             permit.before_write = guard
             for position, item in enumerate(plan, 1):
@@ -2647,17 +2712,25 @@ class Service:
                     if item["uia_ref"] not in s.uia_refs:
                         raise ValueError("UIA_REF_STALE")
                 else:
-                    cmd = dict(item, sid=f["sid"], sequence_identity=original, input_stamp=stamp)
-                    if item["keys"] == ["Enter"]:
-                        path = plan[position - 2]["text"]
+                    cmd = dict(
+                        item,
+                        sid=f["sid"],
+                        sequence_identity=original,
+                        input_stamp=stamp,
+                        ordinary_window=ordinary,
+                        guard_report=True,
+                    )
+                    if item["keys"] == ["Enter"] and not ordinary:
+                        path = verified_path
                         if (
                             not s.modal_parent
-                            or not verified_focus
+                            or not path
                             or not re.fullmatch(r"[a-zA-Z]:\\[^:*?<>|]+", path)
                             or not await self.native.run(lambda: workers.local_folder(path, target))
                         ):
                             raise ValueError("MANUAL_ONLY")
                         cmd["expected_value"] = path
+                    verified_path = None
                 child = self.ledger.start_step(op, position, item)
                 deadline = min(f["deadline_ms"], tick() + 8000)
                 guard()
@@ -2665,8 +2738,14 @@ class Service:
                 if item["op"] == "uia_set_value":
                     start = time.perf_counter()
                     result = await self.native.run(
-                        lambda: self.native.bridge.uia_set_value(
-                            target, item["uia_ref"], item["text"], permit=permit, deadline_ms=deadline
+                        lambda: workers.bridge_call(
+                            "Input",
+                            self.native.bridge.uia_set_value,
+                            target,
+                            item["uia_ref"],
+                            item["text"],
+                            permit=permit,
+                            deadline_ms=deadline,
                         ),
                         writing=True,
                     )
@@ -2675,7 +2754,7 @@ class Service:
                     if result.get("value_verified") is not True:
                         code = workers.normalize_native_code(error_code(result))
                         raise ValueError("VALUE_MISMATCH" if result.get("ok") else code)
-                    verified_focus = result.get("focused_edit") is True
+                    verified_path = item["text"] if result.get("focused_edit") is True else None
                     if not ok and (
                         result.get("sent") != 1
                         or result.get("manual")
@@ -2712,8 +2791,9 @@ class Service:
                 if not ok:
                     raise ValueError("FOCUS")
                 guard()
-                # Native sequence hotkeys verify the focused plain Edit and identity.
-                # The next write resolves its bound reference again. Never publish the
+                # Only skip the intermediate view for selection in an observed
+                # focused Edit. The next write rechecks identity and resolves
+                # the same bound UIA reference again. Never publish the
                 # pre-selection view as fresh, or skip the final read / pre-Enter read.
                 local_edit = item.get("keys") in (["Ctrl", "A"], ["Home"], ["End"], ["Left"], ["Right"])
                 if (
@@ -2770,9 +2850,11 @@ class Service:
             stop_reason=reason,
             writes=metrics,
         )
-        info.update(
-            {k: view[k] for k in ("rev", "result_ref", "reobserve", "rebind", "dialog_closed") if k in view}
-        )
+        # A key ACK and a fresh view do not prove the undo/redo stack changed.
+        # Persist this on the parent so status and retries return the same warning.
+        if any(item.get("keys") in (["Ctrl", "Z"], ["Ctrl", "Y"]) for item in plan[: completed + int(uncertain)]):
+            info.update(stateful_edit=True, readback_required=True, auto_replay=False)
+        info.update({k: view[k] for k in ("rev", "result_ref", "reobserve", "rebind", "dialog_closed") if k in view})
         self.ledger.finish_sequence(op, info, uncertain)
         if reason == "SENSITIVE":
             raise ValueError(reason)
@@ -2870,9 +2952,7 @@ class Service:
         if seq_data.get("reobserve"):
             seq_info["reobserve"] = True
         proof = digest([s.book, op, signature, completed, stop_reason])
-        row = self.ledger.record_local(
-            *intent, proof, channel="web", owner=s.source, sequence_outcome=seq_info
-        )
+        row = self.ledger.record_local(*intent, proof, channel="web", owner=s.source, sequence_outcome=seq_info)
         out = self.receipt(f, row)
         if isinstance(s.tab, Hybrid):
             out["data"].update(s.tab.identity())
@@ -2890,9 +2970,7 @@ class Service:
         local_click = False
         control_action = not web and step in WINDOW_CONTROL_ACTIONS
         restore = False
-        if step not in (
-            (*WEB_ACTIONS, "sequence") if web else (*WINDOW_ACTIONS, *WINDOW_CONTROL_ACTIONS, "sequence")
-        ):
+        if step not in ((*WEB_ACTIONS, "sequence") if web else (*WINDOW_ACTIONS, *WINDOW_CONTROL_ACTIONS, "sequence")):
             raise ValueError("ACT")
         if web:
             if step == "wait_network_idle":
@@ -2910,10 +2988,32 @@ class Service:
             restore = step == "activate_window" and workers.minimized(s.native["hwnd"])
             if not s.signature and not restore:
                 raise ValueError("OBSERVE_REQUIRED")
-        self.check_view(s, f, a, restore=restore)
+        # A child token is an alternative expect, never a caller-supplied HWND.
+        # Root references keep the original same-process authorization only.
+        surface = None
+        view_args = a
+        if not web and step in ("mouse", "hotkey", "key_hold", "type_text") and a["expect"] in s.surfaces:
+            observed_ref, geometry_rev, surface = s.surfaces[a["expect"]]
+            if not s.result or observed_ref != s.result or geometry_rev != s.geometry_rev:
+                raise StaleView("target", "STALE_OR_UNVERIFIED", "expect")
+            freshness.check_age(s)
+            view_args = a | {"expect": observed_ref}
+        self.check_view(s, f, view_args, restore=restore)
         if step == "activate_window" and a["hwnd"] != s.native["hwnd"]:
             raise ValueError("TARGET_CHANGED")
         async with self.admission(f, s, physical=not web, restore=restore) as permit:
+            if surface is not None:
+                # A queued writer must not inherit a newer observation or a
+                # sibling's view after this one-shot selection was consumed.
+                if a["expect"] not in s.surfaces or observed_ref != s.result or geometry_rev != s.geometry_rev:
+                    raise StaleView("target", "STALE_OR_UNVERIFIED", "expect")
+                freshness.check_age(s)
+            if not web and a.get("focus_policy") in ("keep_background", "require_focused"):
+                # Neither UIA control action has a verified background write path.
+                if step == "activate_window" or (
+                    (control_action or step == "sequence") and win32gui.GetForegroundWindow() != s.native["hwnd"]
+                ):
+                    raise BeforeSend("WINDOW_NOT_FOCUSED")
             if web and step == "sequence":
                 return await self.web_sequence(f, a, s, permit, intent)
             if web:
@@ -2925,9 +3025,7 @@ class Service:
                         raise ValueError("TARGET_CHANGED")
                     if step == "click_ref":
                         a = a | {"href": seen["href"], "form_action": seen["form_action"]}
-                        local_click = (
-                            not seen["href"] and not seen["form_action"] and seen.get("local_control")
-                        )
+                        local_click = not seen["href"] and not seen["form_action"] and seen.get("local_control")
                         if s.dom_rev is not None:
                             a = a | {"expected_dom_rev": s.dom_rev}
                     current = s.tab.target_signature()
@@ -2936,17 +3034,13 @@ class Service:
                     item = next((i for i in data.get("items", []) if i["ref"] == a["ref"]), None)
                     if not item or item.get("disabled"):
                         raise ValueError("STALE")
-                    if item.get("relocated") or any(
-                        a[k] != item.get(k) for k in ("href", "form_action") if k in a
-                    ):
+                    if item.get("relocated") or any(a[k] != item.get(k) for k in ("href", "form_action") if k in a):
                         raise ValueError("TARGET_CHANGED")
                     if step == "click_ref":
                         # Supply both expectations even for older callers; absence can drift too.
                         a = a | {k: item.get(k, "") for k in ("href", "form_action")}
                     current = target_signature(s.tab, current)
-                elif step in ("scroll", "activate_tab", "select_tab", "goto", "new_tab") and isinstance(
-                    s.tab, Hybrid
-                ):
+                elif step in ("scroll", "activate_tab", "select_tab", "goto", "new_tab") and isinstance(s.tab, Hybrid):
                     current = s.tab.target_signature()
                 else:
                     current, data = await s.tab.snapshot()
@@ -3057,6 +3151,7 @@ class Service:
                 return self.receipt(f, old)
             signature = None
             prefix = ""
+            meta = {}
             task = asyncio.current_task()
             self.begin_write(task, op)
             try:
@@ -3095,44 +3190,83 @@ class Service:
                         "button",
                         "keys",
                         "newline_mode",
+                        "focus_policy",
                     )
-                    cmd = dict(op=step, sid=f["sid"], op_id=f["op_id"])
+                    cmd = dict(op=step, sid=f["sid"], op_id=f["op_id"], guard_report=True)
                     cmd.update({k: a[k] for k in keys if k in a})
+                    if step == "key_hold" and "key" in a:
+                        # Native resolves the focused thread's HKL after binding,
+                        # not the coordinator's layout at intent/replay time.
+                        key = KEYMAP[canonical_key_name(a["key"])]
+                        if key.legacy_scan is None:
+                            raise BeforeSend("NOT_SUPPORTED")
+                        cmd["key"] = key.name
+                    # Standalone aliases and physical Enter must not bypass a
+                    # dialog's verified sequence by changing the action kind.
+                    if (
+                        step == "hotkey"
+                        and "Enter" in cmd["keys"]
+                        or step == "key_hold"
+                        and (
+                            cmd.get("key") in ("Enter", "NumPadEnter")
+                            or cmd.get("scancode") == KEYMAP["Enter"].scancode
+                        )
+                    ):
+                        if not _ordinary_window(s):
+                            raise BeforeSend("MANUAL_ONLY")
+                    if surface is not None:
+                        cmd["surface"] = surface
+                    s.surfaces.clear()
                     if step == "type_text":
                         cmd.setdefault("newline_mode", "reject")
-                    limit = (
-                        max(15000, 5000 + 4 * len(cmd["text"].encode("utf-16-le")))
-                        if step == "type_text"
-                        else 8000
-                    )
+                    limit = max(15000, 5000 + 4 * len(cmd["text"].encode("utf-16-le"))) if step == "type_text" else 8000
                     deadline = min(f["deadline_ms"], tick() + limit)
+                    if surface is not None:
+                        deadline = min(
+                            deadline, s.freshness["captured_t0_ms"] + PROTOCOL["wave7"]["freshness"]["max_age_ms"]
+                        )
                     if s.dynamic:
                         # Last check after process creation, immediately before the first pipe byte.
                         def verify_frame():
                             if plan is None:
                                 freshness.verify(s, a, workers.inspect_window)
                             else:
-                                freshness.verify_proof(
-                                    s, plan, workers.frame_pool.capture, workers.check_pointer_target
-                                )
+
+                                def check(native, points):
+                                    if surface is None:
+                                        return workers.check_pointer_target(native, points)
+                                    return workers.check_pointer_target(native, points, surface)
+
+                                freshness.verify_proof(s, plan, workers.capture_frame, check)
+                                return bool(plan.screen_points and plan.hashes)
 
                         permit.before_write = verify_frame
+
+                    def send():
+                        nonlocal meta
+                        try:
+                            return self.native.input.send(s.native, cmd, permit, deadline)
+                        finally:
+                            # A cancelled lease before send() has no metadata.
+                            # Never borrow the previous action's switch or stop flags.
+                            meta = self.native.input.last_meta
+
                     try:
-                        ok = await self.native.run(
-                            lambda: self.native.input.send(s.native, cmd, permit, deadline), writing=True
-                        )
+                        ok = await self.native.run(send, writing=True)
                     except ValueError as exc:
                         if str(exc) == "SENSITIVE" and not isinstance(exc, BeforeSend):
                             raise _SensitiveAt("input") from exc
                         raise
-                    meta = self.native.input.last_meta
-                    confirmed = s.modal_parent and (
-                        meta.get("confirmation") or cancelling and meta.get("paired")
+                    confirmed = (
+                        surface is None
+                        and s.modal_parent
+                        and (meta.get("confirmation") or cancelling and meta.get("paired"))
                     )
                     if not ok and not confirmed:
                         code = self.native.input.last_code or meta.get("code")
                         if (
-                            "requested_utf16" in meta
+                            surface is not None
+                            or "requested_utf16" in meta
                             or meta.get("first_reason") != "FOCUS"
                             or meta.get("keys_released") is not True
                             or meta.get("global_stop")
@@ -3144,7 +3278,9 @@ class Service:
                         # A modal dialog can take focus before the old window can be inspected.
                         signature = "focus_changed"
                     permit()
-                    view = await self.modal_view(s, a, permit, before, rebind=not ok, confirmed=confirmed)
+                    view = await self.modal_view(
+                        s, a, permit, before, rebind=not ok or bool(meta.get("activated")), confirmed=confirmed
+                    )
                     if confirmed and not ok and not view.get("dialog_closed"):
                         raise ValueError("UNVERIFIED")
                     if ok:
@@ -3158,17 +3294,29 @@ class Service:
                 self.ledger.cancel_unstarted(op, reason=str(exc) or "before_send")
                 code = str(exc)
                 if not web and (
-                    code in {"SENSITIVE", "MANUAL_ONLY", "UIA_REF_STALE"}
+                    meta.get("activated")
+                    or code in {"SENSITIVE", "MANUAL_ONLY", "UIA_REF_STALE"}
                     or not await self._same_window_view(s, f, a, s.uia_target)
                 ):
                     s.result = ""
                     s.uia_refs = frozenset()
-                meta = dict(self.native.input.last_meta) if not web else {}
                 meta_fields = {
                     k: meta[k]
-                    for k in ("first_reason", "button_time", "stop_signalled", "keys_released")
+                    for k in (
+                        *workers.GUARD_FIELDS,
+                        "button_time",
+                        "stop_signalled",
+                        "focus_stage",
+                        "stage_reason",
+                        "activated",
+                        "focus_changed",
+                    )
                     if k in meta
                 }
+                if surface is not None:
+                    meta_fields["reobserve"] = True
+                if meta.get("activated"):
+                    meta_fields.update(self.require_rebind(s))
                 if meta.get("global_stop") or code in {"BUTTON", "STOP"}:
                     self.halt()
                     out_code = "BUTTON" if (code == "BUTTON" or meta.get("button_time", 0) > 0) else "STOP"
@@ -3183,9 +3331,7 @@ class Service:
                 if meta.get("manual_lock") or code in {"LOCKED", "HUMAN", "STALE_LEASE"}:
                     self.pause_foreground()
                     out_code = (
-                        code
-                        if code in {"LOCKED", "HUMAN", "STALE_LEASE"}
-                        else meta.get("first_reason", "CANCELLED")
+                        code if code in {"LOCKED", "HUMAN", "STALE_LEASE"} else meta.get("first_reason", "CANCELLED")
                     )
                     ctrl = self._control_state(f["sid"])
                     return reply(
@@ -3208,7 +3354,7 @@ class Service:
                     "NOT_CLEARED",
                 }:
                     raise
-                if meta_fields:
+                if meta_fields and (code != "TARGET_REGION_CHANGED" or meta.get("activated")):
                     ctrl = self._control_state(f["sid"])
                     return reply(
                         f,
@@ -3216,6 +3362,8 @@ class Service:
                         code if code.isidentifier() and code.isupper() else "INPUT_UNAVAILABLE",
                         data=ctrl | meta_fields,
                     )
+                if code == "TARGET_REGION_CHANGED" and meta.get("stage_reason"):
+                    exc._stage_reason = meta["stage_reason"]
                 raise
             except Blocked as exc:
                 if exc.code == "SENSITIVE":
@@ -3236,7 +3384,6 @@ class Service:
                     raise
                 if not web:
                     s.result = ""
-                    meta = self.native.input.last_meta
                     if meta.get("global_stop") or self.native.input.last_code in {"BUTTON", "STOP"}:
                         self.halt()
                     elif meta.get("manual_lock") or self.native.input.last_code in {"HUMAN", "LOCKED"}:
@@ -3245,7 +3392,15 @@ class Service:
                         self.halt()
             finally:
                 self.end_write(task, op)
+                if not web and "stage" in meta:
+                    if len(self._guard_reports) >= 256:
+                        self._guard_reports.pop(next(iter(self._guard_reports)))
+                    self._guard_reports[op] = {k: meta[k] for k in workers.GUARD_FIELDS if k in meta}
             out = self.receipt(f, self.ledger.get(op))
+            if meta.get("activated"):
+                out["data"].update(activated=True, focus_changed=True)
+                if not s.rebind:
+                    out["data"].update(self.require_rebind(s))
             if web and out["status"] == "done" and isinstance(s.tab, Hybrid):
                 self.version(s, signature)
                 s.book = digest(["web", s.tab.origin])
@@ -3263,18 +3418,18 @@ class Service:
                     out["data"].update(action_data.get("scroll", {}))
             if not web and out["status"] == "done":
                 out["data"].update(view)
-                if "timing_ms" in self.native.input.last_meta:
-                    out["data"]["timing_ms"] = self.native.input.last_meta["timing_ms"]
+                if "timing_ms" in meta:
+                    out["data"]["timing_ms"] = meta["timing_ms"]
                 if signature == "focus_changed":
                     out["data"].update(first_reason="FOCUS", keys_released=True, focus_changed=True)
+            if surface is not None:
+                out["data"]["reobserve"] = True
             if not web and step == "type_text":
-                meta = self.native.input.last_meta or {}
                 for key in ("requested_utf16", "verified_utf16"):
                     if key in meta:
                         out["data"][key] = meta[key]
             if not web and out["status"] == "unknown":
                 out["data"].update(reobserve=True, rebind=s.rebind)
-                meta = self.native.input.last_meta or {}
                 for key in ("first_reason", "button_time", "stop_signalled", "keys_released"):
                     if key in meta:
                         out["data"][key] = meta[key]
@@ -3301,8 +3456,7 @@ class Service:
         alias = a["alias"].removeprefix("cred://")
         if not s.tab and (
             "ref" in a
-            or Path(s.native["exe_path"]).name.lower()
-            in {"msedge.exe", "chrome.exe", "firefox.exe", "brave.exe"}
+            or Path(s.native["exe_path"]).name.lower() in {"msedge.exe", "chrome.exe", "firefox.exe", "brave.exe"}
         ):
             raise ValueError("MANUAL_ONLY")
         await self._ensure_panel(s)
@@ -3351,6 +3505,7 @@ class Service:
                     try:
                         cmd = dict(
                             op=CREDENTIAL,
+                            focus_policy="require_focused",
                             sid=f["sid"],
                             op_id=f["op_id"],
                             alias=alias,
@@ -3420,11 +3575,7 @@ class Service:
         if not native.input.cleared:
             # Only after verified destruction and quiescence. A credential
             # operation also requires its own explicit field-clear receipt.
-            if (
-                not w
-                or w.credential
-                or not (self._watchdog_released or self._verified_release(native.stop()))
-            ):
+            if not w or w.credential or not (self._watchdog_released or self._verified_release(native.stop())):
                 raise ValueError("NOT_CLEARED")
             native.input.cleared = True
 
@@ -3471,6 +3622,8 @@ class Service:
             if not f.get("sid"):
                 info.pop("result_ref", None)
             out["data"].update(info, stage="sequence", rollback=False)
+            if info.get("stateful_edit") and out["last_verified"] == "local_action":
+                out["last_verified"] = "dispatch"
             if info.get("stop_reason") and row["receipt"] and not row["receipt"].startswith("acknowledged:"):
                 out.update(status="cancelled", code=info["stop_reason"])
         if (row.get("receipt") or "").startswith("dialog_closed:") or out["data"].get("dialog_closed"):
@@ -3496,15 +3649,20 @@ class Service:
             business = "unknown"
         else:
             transport = out["data"].get("dispatch_state", "resolved" if receipt else "unknown")
-            if (
-                not receipt
-                and row["op"] in self.inflight
-                and self.inflight[row["op"]] is not asyncio.current_task()
-            ):
+            if not receipt and row["op"] in self.inflight and self.inflight[row["op"]] is not asyncio.current_task():
                 transport = "sent_pending"
             if out["code"] == "BUSY":
                 transport = "not_sent"
         out["data"].update(transport_state=transport, business_result=business)
+        report = self._guard_reports.get(row["op"])
+        if report and not receipt.startswith("acknowledged:"):
+            out["data"].update(report)
+            if report.get("focus_only"):
+                out["data"]["reobserve"] = True
+                if out["status"] == "done":
+                    out["last_verified"] = "focus_acquired" if report.get("focus_acquired") else "dispatch"
+            if out["status"] == "done" and "text_state" in report:
+                out["last_verified"] = "readback" if report["text_state"] == "verified" else "dispatch"
         return out
 
     def _receipt(self, f, row):

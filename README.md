@@ -31,7 +31,7 @@ WinPilot is engineered around **structured-first observation, batched execution,
 - **Targeted region crops + instant `region_delta`** — When you actually need pixels (charts, custom canvases, dense dashboards), capture 1–8 tight regions instead of the full monitor. With `verify_after="frame"`, WinPilot returns `region_delta.changed_indices` directly in the action reply — zero extra turns to check what changed.
 - **30-second install, zero Visual Studio** — Compiles 3 small C# x64 helpers in ~3 seconds using the `.NET Framework 4.x` `csc.exe` already included in Windows. No multi-GB SDK, no opaque prebuilt `.exe` files.
 
-| Dimension | Screenshot-First Computer-Use (Generic / Built-in CUA) | Browser-Only Multi-Tool MCPs (30+ Tools) | WinPilot v0.1 |
+| Dimension | Screenshot-First Computer-Use (Generic / Built-in CUA) | Browser-Only Multi-Tool MCPs (30+ Tools) | WinPilot v0.2 |
 | :--- | :--- | :--- | :--- |
 | **Tool Schema Overhead** | Vision/coordinate actions | 30–50 tool schemas loaded every turn | **5 tools** (`session`, `observe`, `extract`, `act`, `stop`) |
 | **Typical Observation Payload** | Full-screen PNG on every turn | Full DOM / accessibility dump | **Filtered UIA JSON, compact DOM/table JSON, or 1–8 tight WGC crops** |
@@ -114,6 +114,17 @@ When executing an action with `verify_after="frame"`, WinPilot compares region h
 ```
 
 *(So a ticking clock in region `1` is never mistaken for a page change in region `0`.)*
+
+---
+
+## What's New in v0.2
+
+- **Cross-process embedded child surfaces (`surface_ref`)** — Observe and target embedded child canvases/panes across processes using generation-bound `surface_ref` tokens with unified hit, focus, and guard-phase reporting.
+- **Explicit focus arbitration (`focus_policy`)** — Pass `focus_policy` (`"auto_when_idle"`, `"keep_background"`, or `"require_focused"`) on window actions so agents can observe in the background or avoid interrupting active foreground work.
+- **Unified Set 1 keymap & named `key_hold`** — Schema validation and native input share one authoritative IBM Set 1 keymap; `key_hold` supports canonical key names (resolved on the target window's keyboard layout) as well as raw `scancode` + `extended`.
+- **Ordinary-window vs. `#32770` picker `sequence` separation** — Confirmed ordinary windows unlock expanded editing hotkeys (`Ctrl+Z/Y/C/V/X`, `Backspace`, `Delete`, `Tab`, `Shift+Tab`, `Escape`, arrow/page keys) in a single batched `sequence`, while system file dialogs remain tightly scoped.
+- **Exact `frame_physical` coordinates & strict tri-state freshness** — Frame observations attach output-only `coord_meta` for lossless preview-to-frame coordinate mapping, paired with strict tri-state `content_changed` (`true` / `false` / `"unknown"`) diagnostics.
+- **Runtime version provenance (`meta`)** — Every reply includes `meta.service_build`, `meta.contract_version`, and `meta.native_build_id` while keeping the complete `tools/list` MCP stdio payload compact (`<= 13.5 KB`).
 
 ---
 

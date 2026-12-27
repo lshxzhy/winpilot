@@ -18,10 +18,10 @@ from winpilot.contract.schema import (
     ContractError,
     LIMIT,
     TOOLS,
+    client_envelope as envelope,
     decode,
     describe_error,
     enrich_reply,
-    envelope,
     reply,
     sanitize_error_code,
 )
@@ -70,7 +70,7 @@ def invoke(method, args, *, cancel=None):
     target = _lookup_session_target(args)
     safe_args = args if isinstance(args, dict) else None
     try:
-        req = envelope(method, args)
+        req = envelope(method, args, target=target)
         if method == "session" and req["params"].get("op") == "probe":
             from winpilot.core.service import probe
 

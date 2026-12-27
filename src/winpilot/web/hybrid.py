@@ -6,6 +6,7 @@ from collections import deque
 from contextlib import suppress
 import ctypes
 from hashlib import sha256
+from importlib.resources import files
 import inspect
 import ipaddress
 import json
@@ -48,7 +49,7 @@ def _monitor_dip_rects():
         with suppress(Exception):
             shcore = ctypes.windll.shcore
     for hmon, _hdc, rect in monitors:
-        l, t, r, b = rect
+        left, top, right, bottom = rect
         if awareness in (1, 2) and shcore is not None:
             dx = ctypes.c_uint(96)
             dy = ctypes.c_uint(96)
@@ -59,8 +60,8 @@ def _monitor_dip_rects():
                 ):
                     sx = max(1.0, dx.value / 96.0)
                     sy = max(1.0, dy.value / 96.0)
-                    l, t, r, b = l / sx, t / sy, r / sx, b / sy
-        rects.append((l, t, r, b))
+                    left, top, right, bottom = left / sx, top / sy, right / sx, bottom / sy
+        rects.append((left, top, right, bottom))
     return rects
 
 
@@ -170,7 +171,6 @@ VISIBLE = """e=>!!e.getClientRects().length && getComputedStyle(e).visibility===
     && (!e.checkVisibility || e.checkVisibility({opacityProperty:true,visibilityProperty:true}))"""
 SECRET = r"""e=>e.matches('input[type=password]') ||
     /(?:^|\s)(?:(?:current-|new-)?password|one-time-code|cc-[\w-]+)(?:\s|$)/i.test(e.getAttribute('autocomplete')||'')"""
-from importlib.resources import files
 
 PAGER = files("winpilot.resources").joinpath("pager.js").read_text("utf-8")
 RESOLVE_LINK = r"""(raw, base=document.baseURI || location.href)=>{

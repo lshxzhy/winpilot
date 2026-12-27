@@ -206,7 +206,7 @@ def project(rows, fields, pk, source, proof, account):
             elif not scalar(value):
                 gaps.add("missing_or_invalid_field")
                 value = None
-            elif types.setdefault(key, type(value)) != type(value):
+            elif types.setdefault(key, type(value)) is not type(value):
                 gaps.add("field_type_changed")
             row[key] = value
         key = row[pk]

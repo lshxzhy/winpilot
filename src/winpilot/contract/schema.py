@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from winpilot.contract.content import CONTENT_SOURCES
+from winpilot.contract.keymap import KEYMAP, canonical_hotkey, canonical_key_name
 
 PROTOCOL = json.loads(Path(__file__).with_name("protocol.json").read_text("utf-8"))
 LIMIT = PROTOCOL["frame"]["max_bytes"]
@@ -121,22 +122,50 @@ WEB_SEQUENCE_OPS = ("fill_ref", "select_option", "select_ref", "scroll")
 WINDOW_SEQUENCE_OPS = ("uia_set_value", "hotkey")
 FLAG = {"type": "boolean", "default": False}
 KEY_FIELDS = dict(business_key=ID, idempotency_key=ID, content_source=choice(*CONTENT_SOURCES))
+CONTENT_STATES = tuple(PROTOCOL["wave7"]["freshness"]["content_changed"])
 FRESHNESS = dict(
     target_epoch=ID,
     geometry_rev=NATURAL,
     frame_id=POS,
     captured_t0_ms=NATURAL,
-    content_changed=choice(True, False, "unknown"),
+    content_changed=choice(*CONTENT_STATES) | {"description": "默认省略"},
     target_region_hash={"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
 )
 WINDOW_ACTIONS = ("mouse", "hotkey", "key_hold", "type_text")
-SEQUENCE_HOTKEYS = (("Ctrl", "A"), ("Home",), ("End",), ("Left",), ("Right",), ("Enter",))
+KEYBOARD = PROTOCOL["window_keyboard"]
+HOLD = KEYBOARD["key_hold"]
+WEB_PRESS_KEYS = (
+    "Enter",
+    "Tab",
+    "Escape",
+    "ArrowDown",
+    "ArrowUp",
+    "Space",
+    "ArrowLeft",
+    "ArrowRight",
+    "Backspace",
+    "Delete",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
+)
+VERIFIED_EDIT_HOTKEYS = tuple(map(canonical_hotkey, KEYBOARD["sequence"]["verified_edit"]))
+SEQUENCE_HOTKEYS = VERIFIED_EDIT_HOTKEYS + tuple(map(canonical_hotkey, KEYBOARD["sequence"]["ordinary_extra"]))
+HOTKEY_KEYS = tuple(name for name, key in KEYMAP.items() if key.native_name is not None)
+KEY_HOLD_KEYS = tuple(name for name, key in KEYMAP.items() if key.legacy_scan is not None)
 CREDENTIAL = "fill_credential"
 URL = {"type": "string", "minLength": 9, "maxLength": 2048}
 COORD = {"type": "number", "minimum": 0, "maximum": 65535}
 KEY = {"type": "string", "pattern": "^[A-Za-z0-9]{1,20}$"}
 
 
+def _sequence_keys(combinations):
+    names = dict.fromkeys(name for chord in combinations for name in chord)
+    return {"type": "array", "minItems": 1, "maxItems": 2, "items": {"type": "string", **choice(*names)}}
+
+
+REGION_SPACE = PROTOCOL["wave7"]["region_space"]
 REGION_MAX_AREA = 262144
 MAX_REGIONS = 8
 STATIC_TARGETS = ("example", "python", "ietf")
@@ -284,7 +313,7 @@ ACT_REQUIRED_FIELDS = {
     "type_text": ("text",),
     "mouse": ("action", "x", "y", "coord_space"),
     "hotkey": ("keys",),
-    "key_hold": ("scancode", "extended", "duration_ms"),
+    "key_hold": tuple(HOLD["required"]),
     CREDENTIAL: ("alias",),
     "goto": ("url",),
     "new_tab": ("url",),
@@ -324,6 +353,9 @@ def _action_fields(op, action):
         optional.update(opt)
     elif op == "type_text":
         optional.add("newline_mode")
+    elif op == "key_hold":
+        for group in HOLD["one_of"]:
+            optional.update(group)
     elif op == "scroll":
         optional.update(("ref", "pixels", "direction"))
     elif op in ("click_ref", "fill_ref", "select_ref", "select_option"):
@@ -359,6 +391,7 @@ REGISTERED_ERROR_CODES = frozenset(
         "STALE_OR_UNVERIFIED",
         "STRING",
         "TABLE_INDEX",
+        "TARGET_OUTSIDE_REGION",
         "UNSAFE_URL",
         "WINDOW_NOT_FOCUSED",
     }
@@ -381,7 +414,7 @@ def _copy_safe(value):
 class ContractError(ValueError):
     """Backward-compatible ValueError carrying structured, zero-echo contract diagnostics."""
 
-    def __init__(self, code, *, field=None, rule="", allowed=None, limit=None, hint="", retryable=True):
+    def __init__(self, code, *, field=None, rule="", allowed=None, limit=None, hint="", retryable=True, details=None):
         safe_code = sanitize_error_code(code)
         super().__init__(safe_code)
         self.code = safe_code
@@ -391,9 +424,10 @@ class ContractError(ValueError):
         self.limit = _copy_safe(limit)
         self.hint = hint
         self.retryable = bool(retryable)
+        self.details = _copy_safe(details or {})
 
     def to_dict(self):
-        return {
+        return _copy_safe(self.details) | {
             "detail_code": sanitize_error_code(self.code),
             "field": self.field,
             "rule": self.rule,
@@ -402,6 +436,61 @@ class ContractError(ValueError):
             "hint": self.hint,
             "retryable": self.retryable,
         }
+
+
+_UNSET = object()
+_VIEW_DEFAULT = "视图引用默认只传 sid + rev + expect，不必抄回派生字段。"
+
+
+def _is_content_state(value):
+    return type(value) is bool or (type(value) is str and value == "unknown")
+
+
+def content_changed_diagnostic(got, *, expected=_UNSET):
+    """Closed field-only diagnostic; never stringify arbitrary input or a request."""
+
+    def safe(value):
+        if (
+            _is_content_state(value)
+            or (type(value) is int and value in (0, 1))
+            or (type(value) is str and value in ("true", "false", "0", "1"))
+        ):
+            return value
+        return None
+
+    known = _is_content_state(expected)
+    json_types = (bool, str, int, float, list, dict, type(None))
+    return dict(
+        field="content_changed",
+        expected_type=type(expected).__name__ if known else 'bool | "unknown"',
+        got_type=type(got).__name__ if type(got) in json_types else "other",
+        expected=list(CONTENT_STATES) if expected is _UNSET else (expected if known else None),
+        got=safe(got),
+    )
+
+
+def check_content_changed(args, *, expected=_UNSET):
+    """Omission makes no assertion. In particular 0 == False is not a match."""
+    if "content_changed" not in args:
+        return
+    got = args["content_changed"]
+    if not _is_content_state(got):
+        raise ContractError(
+            "ARGUMENTS",
+            field="content_changed",
+            rule="schema.enum",
+            allowed=CONTENT_STATES,
+            details=content_changed_diagnostic(got),
+            hint='content_changed 只接受布尔 true、false 或字符串 "unknown"。' + _VIEW_DEFAULT,
+        )
+    if expected is not _UNSET and (type(got) is not type(expected) or got != expected):
+        raise ContractError(
+            "STALE_OR_UNVERIFIED",
+            field="content_changed",
+            rule="act.view_match",
+            details=content_changed_diagnostic(got, expected=expected),
+            hint=_VIEW_HINTS["content_changed"],
+        )
 
 
 def _fail(code, *, field=None, rule="", allowed=None, limit=None, hint="", retryable=True):
@@ -474,7 +563,7 @@ REGIONS = {"type": "array", "minItems": 1, "maxItems": MAX_REGIONS, "items": REG
 
 
 WEB_REF = {"type": "string", "pattern": "^@e[1-9][0-9]{0,15}$"}
-ACT_EXPECT = "Use the actual data.result_ref from the last observation."
+ACT_EXPECT = "Use the actual data.result_ref from the last observation; omit derived freshness fields by default."
 ACT_REV = "Revision from the same observation."
 ACT_VIEW_ARGS = f"expect {ACT_EXPECT} rev {ACT_REV} "
 ACT_OP_ID = "Unique operation ID. Reuse only for the same intent."
@@ -517,9 +606,7 @@ TOOLS = {
         op_id=ID,
         book=ID,
         channel=choice(*OPEN_CHANNELS),
-        case=choice(
-            "normal", "duplicate", "mixed", "swap", "redirect", "empty", "fake", "drop", "async", "repeated"
-        ),
+        case=choice("normal", "duplicate", "mixed", "swap", "redirect", "empty", "fake", "drop", "async", "repeated"),
     ),
     "observe": tool(
         "sid",
@@ -593,15 +680,7 @@ TOOLS = {
                     "direction": choice("up", "down", "left", "right"),
                     "pixels": {**POS, "maximum": 100000},
                     "text": {"type": "string", "minLength": 1, "maxLength": TEXT_LIMIT},
-                    "keys": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 2,
-                        "items": {
-                            "type": "string",
-                            "enum": ["Ctrl", "A", "Home", "End", "Left", "Right", "Enter"],
-                        },
-                    },
+                    "keys": _sequence_keys(VERIFIED_EDIT_HOTKEYS),
                 },
             },
         },
@@ -622,22 +701,7 @@ TOOLS = {
             "maxItems": 32,
             "items": {"type": "string", "minLength": 1, "maxLength": 4096},
         },
-        key=choice(
-            "Enter",
-            "Tab",
-            "Escape",
-            "ArrowDown",
-            "ArrowUp",
-            "Space",
-            "ArrowLeft",
-            "ArrowRight",
-            "Backspace",
-            "Delete",
-            "Home",
-            "End",
-            "PageUp",
-            "PageDown",
-        ),
+        key=KEY | {"description": "web press; key_hold: duration_ms + (key OR scancode + extended)"},
         alias={"type": "string", "pattern": "^cred://[A-Za-z0-9_-]{1,48}$"},
         newline_mode=choice("reject", "enter", "shift_enter"),
         hwnd=POS,
@@ -651,9 +715,9 @@ TOOLS = {
         delta={"type": "integer", "minimum": -12000, "maximum": 12000, "not": {"const": 0}},
         coord_space=choice("client_logical", "client_physical", "norm"),
         keys={"type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": True, "items": KEY},
-        scancode={**POS, "maximum": 127},
+        scancode={**POS, "maximum": HOLD["scancode"][1]},
         extended={"type": "boolean"},
-        duration_ms={**POS, "maximum": 5000},
+        duration_ms={**POS, "maximum": HOLD["duration_ms"][1]},
         hold_before_ms={**NATURAL, "maximum": 300},
         hold_after_ms={**NATURAL, "maximum": 300},
         text={"type": "string", "minLength": 1, "maxLength": TEXT_LIMIT},
@@ -731,6 +795,13 @@ def _drag_within_guard_budget(duration_ms, hold_before_ms, hold_after_ms):
     return hold_before_ms + steps_ms + hold_after_ms + 6 <= guard_limit_ms - DRAG_GUARD_MARGIN_MS
 
 
+def valid_region(rect):
+    return (
+        isinstance(rect, (list, tuple))
+        and len(rect) == 4
+        and all(type(n) is int and 0 <= n < 2**31 for n in rect)
+        and 0 < rect[2] * rect[3] <= REGION_MAX_AREA
+    )
 def _known_schema_keys(method):
     props = TOOLS.get(method, {}).get("properties", {})
     keys = set(props.keys())
@@ -882,14 +953,79 @@ def _schema_error(method, args, err):
     )
 
 
+def _try_key_name(value):
+    if isinstance(value, str):
+        try:
+            return canonical_key_name(value)
+        except ValueError:
+            pass
+    return value
+
+
+def _key_name(value, field, *, allowed=None):
+    try:
+        return canonical_key_name(value)
+    except ValueError:
+        _fail(
+            "ARGUMENTS",
+            field=field,
+            rule="schema.enum",
+            allowed=list(KEYMAP) if allowed is None else list(allowed),
+            hint="未知窗口键名；请使用键表中的标准名或别名。",
+        )
+
+
+def _check_keyboard(op, args):
+    if op == "press":
+        if args["key"] not in WEB_PRESS_KEYS:
+            _fail(
+                "ARGUMENTS",
+                field="key",
+                rule="schema.enum",
+                allowed=WEB_PRESS_KEYS,
+                hint="press 仅支持网页按键；窗口请用 hotkey 或 key_hold。",
+            )
+    elif op == "key_hold":
+        named, raw = HOLD["one_of"]
+        present = args.keys() & {*named, *raw}
+        if present not in (set(named), set(raw)):
+            field = "key" if not present or "key" in present else next(k for k in raw if k not in present)
+            _fail(
+                "ACT",
+                field=field,
+                rule="key_hold.one_of",
+                allowed=HOLD["one_of"],
+                hint="key_hold 除 duration_ms 外，必须只传 key 或同时传 scancode 和 extended。",
+            )
+        if "key" in present and KEYMAP[_key_name(args["key"], "key", allowed=KEY_HOLD_KEYS)].legacy_scan is None:
+            _fail(
+                "NOT_SUPPORTED",
+                field="key",
+                rule="key_hold.unrepresentable",
+                hint="旧扫描码格式不能表示 E1 或多字节按键；未派发。",
+                retryable=False,
+            )
+    elif op == "hotkey":
+        for i, value in enumerate(args["keys"]):
+            field = f"keys[{i}]"
+            if KEYMAP[_key_name(value, field, allowed=HOTKEY_KEYS)].native_name is None:
+                _fail(
+                    "NOT_SUPPORTED",
+                    field=field,
+                    rule="hotkey.unrepresentable",
+                    hint="当前 hotkey 无法准确表示该按键；未派发。",
+                    retryable=False,
+                )
+        try:
+            canonical_hotkey(args["keys"])
+        except ValueError:
+            _fail("ARGUMENTS", field="keys", rule="schema.unique_items", hint="同一按键的不同别名不能重复按下。")
+
+
 def _check_action_fields(args, errors):
     steps = args.get("steps")
     spec = TOOLS["act"]
-    if (
-        not isinstance(steps, list)
-        or len(steps) != 1
-        or steps[0] not in spec["properties"]["steps"]["items"]["enum"]
-    ):
+    if not isinstance(steps, list) or len(steps) != 1 or steps[0] not in spec["properties"]["steps"]["items"]["enum"]:
         return
     op = steps[0]
     required, optional = _action_fields(op, args.get("action"))
@@ -933,13 +1069,9 @@ def _check_action_fields(args, errors):
     )
 
 
-def validate(method, args):
-    if (
-        method == "session"
-        and isinstance(args, dict)
-        and args.get("op") == "open"
-        and args.get("target") == "web"
-    ):
+def validate(method, args, *, ordinary_window=False):
+    """ordinary_window is a trusted target decision, never a field on the wire."""
+    if method == "session" and isinstance(args, dict) and args.get("op") == "open" and args.get("target") == "web":
         check_web(args)
     if method == "stop":
         # Do not wait for a concurrent cold import of the ordinary validator.
@@ -984,9 +1116,22 @@ def validate(method, args):
         )
     from jsonschema import Draft202012Validator
 
-    validator = Draft202012Validator(TOOLS[method])
+    spec = TOOLS[method]
+    # An indeterminate classifier result (e.g. "unknown") is not confirmation.
+    ordinary_window = ordinary_window is True
+    if method == "act" and ordinary_window:
+        # The current service still assumes Enter has a preceding verified edit.
+        # Do not widen unclassified/modal plans or mutate the shared MCP schema.
+        props = spec["properties"]
+        sequence = props["sequence"]
+        child = sequence["items"]
+        fields = child["properties"] | {"keys": _sequence_keys(SEQUENCE_HOTKEYS)}
+        sequence = sequence | {"items": child | {"properties": fields}}
+        spec = spec | {"properties": props | {"sequence": sequence}}
+    validator = Draft202012Validator(spec)
     errors = validator.iter_errors(args)
     if method == "act" and isinstance(args, dict):
+        check_content_changed(args)
         errors = list(errors)
         _check_action_fields(args, errors)
     err = next(iter(errors), None)
@@ -1344,7 +1489,7 @@ def validate(method, args):
             )
         region_field = "region" if "region" in args else "regions"
         for rect in [args["region"]] if "region" in args else args.get("regions", []):
-            if any(type(n) is not int for n in rect) or not 0 < rect[2] * rect[3] <= REGION_MAX_AREA:
+            if not valid_region(rect):
                 _fail(
                     "REGION",
                     field=region_field,
@@ -1358,14 +1503,14 @@ def validate(method, args):
                 )
     elif method == "act":
         (op,) = args["steps"]
+        _check_keyboard(op, args)
         if op == "sequence":
             plan = args.get("sequence", [])
+            combinations = SEQUENCE_HOTKEYS if ordinary_window else VERIFIED_EDIT_HOTKEYS
             has_win = any(c["op"] in WINDOW_SEQUENCE_OPS for c in plan)
             has_web = any(c["op"] in WEB_SEQUENCE_OPS for c in plan)
             if has_win and has_web:
-                _fail(
-                    "ACT", field="sequence", rule="sequence.mixed_target", hint="Check sequence mixed target."
-                )
+                _fail("ACT", field="sequence", rule="sequence.mixed_target", hint="Check sequence mixed target.")
             if has_win and len(plan) > 4:
                 _fail(
                     "ARGUMENTS",
@@ -1380,18 +1525,19 @@ def validate(method, args):
                     required_child = set(ACT_REQUIRED_FIELDS[cop]) | {"op"}
                     if set(child) != required_child:
                         _fail("ACT", field="sequence", rule="sequence.local_fields")
-                    if cop == "hotkey" and tuple(child["keys"]) not in SEQUENCE_HOTKEYS:
+                    if cop == "hotkey" and tuple(child["keys"]) not in combinations:
                         _fail(
                             "ACT",
                             field="sequence",
                             rule="sequence.local_keys",
-                            allowed=SEQUENCE_HOTKEYS,
+                            allowed=combinations,
                             hint="Check sequence local keys.",
                         )
-                    if child.get("keys") == ["Enter"] and (
-                        index != len(plan) - 1 or not index or plan[index - 1]["op"] != "uia_set_value"
-                    ):
-                        _fail("ACT", field="sequence", rule="sequence.verified_edit_before_enter")
+                    if child.get("keys") == ["Enter"]:
+                        if index != len(plan) - 1:
+                            _fail("ACT", field="sequence", rule="sequence.enter_last")
+                        if not ordinary_window and (not index or plan[index - 1]["op"] != "uia_set_value"):
+                            _fail("ACT", field="sequence", rule="sequence.verified_edit_before_enter")
                     text = child.get("text", "")
                     if (
                         len(text.encode("utf-16-le", "surrogatepass")) > 2 * TEXT_LIMIT
@@ -1429,8 +1575,7 @@ def validate(method, args):
                             len(text.encode("utf-16-le")) > 2 * TEXT_LIMIT
                             or "cred://" in text.lower()
                             or any(
-                                (ord(c) < 32 and not (multiline and c in "\n\t")) or 127 <= ord(c) < 160
-                                for c in text
+                                (ord(c) < 32 and not (multiline and c in "\n\t")) or 127 <= ord(c) < 160 for c in text
                             )
                         ):
                             _fail(
@@ -1471,7 +1616,7 @@ def validate(method, args):
         for k in ("x", "y", "x2", "y2"):
             if k in extra:
                 val = args[k]
-                if args.get("coord_space") != "norm" and not isinstance(val, int):
+                if args.get("coord_space") != "norm" and type(val) is not int:
                     _fail(
                         "ACT",
                         field=k,
@@ -1502,9 +1647,7 @@ def validate(method, args):
                 hint="Check act mouse drag guard budget.",
             )
         if "text" in args:
-            multiline = op == "fill_ref" or (
-                op == "type_text" and args.get("newline_mode", "reject") != "reject"
-            )
+            multiline = op == "fill_ref" or (op == "type_text" and args.get("newline_mode", "reject") != "reject")
             text = args["text"].replace("\r\n", "\n") if multiline else args["text"]
             if "cred://" in text.lower():
                 _fail(
@@ -1539,19 +1682,31 @@ def validate(method, args):
                 )
 
 
-def validate_for_target(method, args, target):
+def validate_for_target(method, args, target, *, ordinary_window=False):
     """Validate request arguments against target-specific constraints from the single spec."""
     if not isinstance(args, dict):
-        _fail(
-            "ARGUMENTS", field="arguments", rule="schema.type", allowed=["object"], hint="Check schema type."
-        )
+        _fail("ARGUMENTS", field="arguments", rule="schema.type", allowed=["object"], hint="Check schema type.")
     params = dict(args)
     normalize(method, params)
-    validate(method, params)
+    validate(method, params, ordinary_window=target == "window" and ordinary_window)
     if target not in TARGET_CONSTRAINTS:
         return
     spec = TARGET_CONSTRAINTS[target]
-    if method == "extract":
+    if method == "act":
+        (op,) = params["steps"]
+        if op not in spec["act_steps"]:
+            _fail(
+                "ACT",
+                field="steps[0]",
+                rule="act.target_step",
+                allowed=spec["act_steps"],
+                hint="该目标不支持此动作。网页 press 和窗口 hotkey、key_hold 不可混用。",
+            )
+        if op == "sequence":
+            ops = WINDOW_SEQUENCE_OPS if target == "window" else WEB_SEQUENCE_OPS
+            if any(child["op"] not in ops for child in params["sequence"]):
+                _fail("ACT", field="sequence", rule="sequence.mixed_target", allowed=ops)
+    elif method == "extract":
         if not spec["extract_supported"]:
             allowed_targets = [name for name, cfg in TARGET_CONSTRAINTS.items() if cfg["extract_supported"]]
             _fail(
@@ -1588,12 +1743,10 @@ def validate_for_target(method, args, target):
 
 
 _VIEW_HINTS = {
-    key: (
-        f"View mismatch: {key}. Run observe or extract again. "
-        "Use data.result_ref for expect and data.rev for rev."
-    )
+    key: (f"View mismatch: {key}. Run observe or extract again. Use data.result_ref for expect and data.rev for rev.")
     for key in (*FRESHNESS, "expect", "rev")
 }
+_VIEW_HINTS["content_changed"] += " " + _VIEW_DEFAULT
 
 
 def view_reason(detail):
@@ -1612,6 +1765,13 @@ def view_error(field=None):
         retryable=True,
         hint=_VIEW_HINTS.get(field, "View unavailable or unverified. Run observe or extract again."),
     )
+
+
+def _view_diagnostic(detail, args, expected=None):
+    # The view gate may report only the failed field. Never invent the saved state.
+    if detail.get("field") == "content_changed" and isinstance(args, dict) and "content_changed" in args:
+        return detail | content_changed_diagnostic(args["content_changed"], expected=expected)
+    return detail
 
 
 def describe_error(code, *, method=None, args=None, target=None):
@@ -1785,7 +1945,7 @@ def enrich_reply(method, args, response, *, target=None):
         return response
     if code == "STALE_OR_UNVERIFIED" and response.get("status") == "cancelled":
         old = response.get("data") or {}
-        data = view_error(old.get("field"))
+        data = _view_diagnostic(view_error(old.get("field")), args, old.get("expected"))
         data["reobserve"] = True
         if old.get("stale_reason") in ("target", "geometry", "frame", "focus"):
             data["stale_reason"] = old["stale_reason"]
@@ -1800,9 +1960,7 @@ def enrich_reply(method, args, response, *, target=None):
         data.setdefault(key, detail[key])
     if code == "OP_CONFLICT":
         # reply() mirrors request identifiers even when the ledger rejects the action.
-        response = response | {
-            key: "" for key in ("rid", "sid", "op_id") if key in response and key in (args or {})
-        }
+        response = response | {key: "" for key in ("rid", "sid", "op_id") if key in response and key in (args or {})}
     return response | {"data": data}
 
 
@@ -1811,6 +1969,7 @@ def capability_matrix():
     return {
         "version": "1.0.0",
         "tools": list(TOOLS.keys()),
+        "act_example": _copy_safe(PROTOCOL["wave7"]["act_example"]),
         "error_fields": list(CONTRACT_ERROR_FIELDS),
         "session_ops": {
             op: {
@@ -1847,6 +2006,7 @@ def capability_matrix():
         },
         "observe": {
             "modes": list(OBSERVE_CONSTRAINTS["modes"]),
+            "region_space": REGION_SPACE,
             "uia_views": list(OBSERVE_CONSTRAINTS["uia_views"]),
             "uia_result": {
                 "controls": "nodes",
@@ -1872,6 +2032,7 @@ def capability_matrix():
         "act": {
             step: {
                 "required": list(req),
+                **({"one_of": _copy_safe(HOLD["one_of"])} if step == "key_hold" else {}),
                 **(
                     {
                         "variants": {
@@ -1933,6 +2094,20 @@ def normalize(method, args):
         args.setdefault("mode", "frame")
     if method == "act" and isinstance(args.get("steps"), str) and args["steps"]:
         args["steps"] = [args["steps"]]
+    if method == "act":
+        steps = args.get("steps")
+        if steps == ["key_hold"] and "key" in args:
+            args["key"] = _try_key_name(args["key"])
+        elif steps == ["hotkey"] and isinstance(args.get("keys"), list):
+            args["keys"] = [_try_key_name(value) for value in args["keys"]]
+        elif steps == ["sequence"] and isinstance(args.get("sequence"), list):
+            # The envelope makes a shallow copy. Do not rewrite the caller's plan.
+            args["sequence"] = [
+                child | {"keys": [_try_key_name(value) for value in child["keys"]]}
+                if isinstance(child, dict) and child.get("op") == "hotkey" and isinstance(child.get("keys"), list)
+                else child
+                for child in args["sequence"]
+            ]
     if (
         method == "act"
         and args.get("allow_commit") is False
@@ -1952,14 +2127,11 @@ def normalize(method, args):
         args["text"] = args["text"].replace("\r\n", "\n")
 
 
-def envelope(method, args, epoch=0, seq=1):
-    if not isinstance(args, dict):
-        _fail(
-            "ARGUMENTS", field="arguments", rule="schema.type", allowed=["object"], hint="Check schema type."
-        )
-    params = dict(args)
-    normalize(method, params)
-    validate(method, params)
+FOCUS_POLICIES = ("auto_when_idle", "keep_background", "require_focused")
+FOCUS_POLICY_STEPS = (*WINDOW_ACTIONS, *WINDOW_CONTROL_ACTIONS, "sequence", CREDENTIAL)
+
+
+def _pack_frame(method, params, epoch=0, seq=1):
     ttl = params.pop("timeout_ms", 30000)
     params.pop("v", None)
     return dict(
@@ -1974,6 +2146,48 @@ def envelope(method, args, epoch=0, seq=1):
         method=method,
         params=params,
     )
+
+
+def envelope(method, args, epoch=0, seq=1):
+    if not isinstance(args, dict):
+        _fail("ARGUMENTS", field="arguments", rule="schema.type", allowed=["object"], hint="参数必须为对象。")
+    params = dict(args)
+    normalize(method, params)
+    validate(method, params)
+    return _pack_frame(method, params, epoch=epoch, seq=seq)
+
+
+def client_envelope(method, args, epoch=0, seq=1, *, target=None):
+    """CLI/MCP framing: validate focus_policy and defer window-class sequence checks to service."""
+    if method != "act" or not isinstance(args, dict):
+        return envelope(method, args, epoch=epoch, seq=seq)
+    params = dict(args)
+    has_policy = "focus_policy" in params
+    policy = params.pop("focus_policy", None)
+    if has_policy and (type(policy) is not str or policy not in FOCUS_POLICIES):
+        _fail(
+            "ARGUMENTS",
+            field="focus_policy",
+            rule="schema.enum",
+            allowed=FOCUS_POLICIES,
+            hint="focus_policy 仅支持 auto_when_idle、keep_background 或 require_focused。",
+        )
+    normalize("act", params)
+    allow_ordinary = params.get("steps") == ["sequence"] and target in (None, "window")
+    validate("act", params, ordinary_window=allow_ordinary)
+    if has_policy:
+        (op,) = params["steps"]
+        web_seq = op == "sequence" and any(c.get("op") in WEB_SEQUENCE_OPS for c in params.get("sequence", ()))
+        if op not in FOCUS_POLICY_STEPS or web_seq or target not in (None, "window"):
+            _fail(
+                "ARGUMENTS",
+                field="focus_policy",
+                rule="act.focus_policy.window_only",
+                allowed=list(FOCUS_POLICY_STEPS),
+                hint="focus_policy 仅支持窗口动作。",
+            )
+        params["focus_policy"] = policy
+    return _pack_frame("act", params, epoch=epoch, seq=seq)
 
 
 def unpack(f):
@@ -1993,11 +2207,16 @@ def unpack(f):
     args = p | {k: f[k] for k in ("sid", "op_id", "rev", "rid") if f[k]}
     normalize(f["method"], args)
     validate(f["method"], args)
+    if f["method"] == "act" and args["steps"] == ["hotkey"]:
+        # Only the standalone VK path needs the legacy native spelling.
+        args["keys"] = [KEYMAP[name].native_name for name in args["keys"]]
     return args
 
 
 def reply(f, status="done", code="OK", *, verified="", data=None, **extra):
     assert status in PROTOCOL["status"]
+    if code == "STALE_OR_UNVERIFIED" and isinstance(data, dict):
+        data = _view_diagnostic(data, f.get("params"), data.get("expected"))
     out = {k: f.get(k, "") for k in ("rid", "sid", "op_id")}
     out.update(
         v=1,

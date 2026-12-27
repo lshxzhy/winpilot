@@ -98,6 +98,7 @@ internal class Permit {
     public int? timeout_ms {get;set;}
     public Target target {get;set;}
     public Target previous {get;set;}
+    public Target.Surface surface {get;set;}
     public string uia_ref {get;set;}
     internal bool Extension {get {return op=="uia_invoke" || op=="uia_set_value" || op=="activate_window";}}
     public string text {get;set;}
@@ -125,8 +126,6 @@ internal class Permit {
     public int delta {get;set;}
     public string button {get;set;}
     public string[] keys {get;set;}
-    public int scancode {get;set;}
-    public bool extended {get;set;}
     public int duration_ms {get;set;}
     public long hwnd {get;set;}
     public int pid {get;set;}
@@ -159,7 +158,7 @@ internal unsafe class Ledger : IDisposable {
         Ack=22,LastUp=23,Manual=24,InFlight=25,ButtonTime=27,
         HitKindSlot=370,HitPointX=371,HitPointY=372,HitRectLeft=373,HitRectTop=374,
         HitRectRight=375,HitRectBottom=376,HitRectValid=377,HitPhaseSlot=378,Activating=379,
-        HardStop=380;
+        HardStop=380,PhaseSlot=382,FirstPhase=383,Releases=384,FocusSeen=385;
     // 11 records: VK (or button), scan, flags, phase. Separate physical ownership bits
     // survive races between a WM_INPUT delivery and the publication of a new intent.
     const int Count=28,Stack=32,Users=100;
@@ -190,7 +189,10 @@ internal unsafe class Ledger : IDisposable {
     internal const int RELEASED=0,INTENDED_DOWN=1,ACTIVE_DOWN=2;
     internal enum Fault {None, Button, Human, Focus, Disconnect, InputExit, GuardExit,
         Heartbeat, Expired, Stop, Occupied, SendFailed, Unavailable, RawFailed, Desktop, InvalidControl,
-        SENSITIVE, UIA_TIMEOUT, TARGET_CHANGED, OCCLUDED}
+        SENSITIVE, UIA_TIMEOUT, TARGET_CHANGED, OCCLUDED, FOCUS_UNKNOWN, CAPTURE_CONFLICT,
+        READBACK_UNAVAILABLE, VALUE_MISMATCH, EDIT_TIMEOUT, READBACK_LIMIT}
+    internal enum Stage {resolve, focus, arm, down, hold, up, verify}
+    internal void At(Stage phase) {this[PhaseSlot]=(int)phase;}
     internal enum HitKind {None=0, SelfGuard=1, SelfStopBar=2, OtherWindow=3, DisabledTarget=4,
         CursorMismatch=5, NoWindow=6}
     internal enum HitPhase {None=0, PreMoveEnd=1, PreMoveStart=2, PostMoveStart=3, PrePressStart=4,
@@ -262,11 +264,13 @@ internal unsafe class Ledger : IDisposable {
         }
     }
     readonly WaitHandle owner;
+    readonly ProcessSignal leafProcess;
     public void Dispose() {
         if(stopEvent!=null) stopEvent.Dispose();
         if(releasedEvent!=null) releasedEvent.Dispose();
         if(peer!=null && peer!=owner) peer.Dispose();
         if(writerThread!=null) writerThread.Dispose();
+        if(leafProcess!=null) leafProcess.Dispose();
         if(parent!=null) parent.Dispose();
         if(writer!=null) writer.Dispose();
         if(wake!=null) wake.Dispose();
@@ -294,12 +298,14 @@ internal unsafe class Ledger : IDisposable {
             ack=new EventWaitHandle(false,EventResetMode.AutoReset,name+".ack");
             if(guard) {
                 this[Epoch]=p.epoch;
+                At(Stage.arm);
                 this[GuardPid]=Process.GetCurrentProcess().Id;
                 this[Tag]=(uint)Guid.NewGuid().GetHashCode() | 1U;
             } else {
                 if(this[GuardPid]!=p.watchdog || this[Epoch]!=p.epoch || this[InputPid]!=0)
                     throw new InvalidOperationException("STALE_LEASE");
                 peer=new ProcessSignal(p.watchdog);
+                if(p.surface!=null) leafProcess=new ProcessSignal(p.surface.child_pid);
                 approval=new WaitHandle[]{peer,parent,ack};
             }
         } catch {Dispose();throw;}
@@ -327,12 +333,34 @@ internal unsafe class Ledger : IDisposable {
                 break;
         }
         if(reason==Fault.Human || reason==Fault.Button) this[Manual]=1;
+        long phase=this[PhaseSlot];
         if(Interlocked.CompareExchange(ref slots[Reason],(int)reason,0)==0) {
+            this[FirstPhase]=phase;
             this[BeginStop]=at;
             this[Epoch]=0;
         }
         ack.Set();
         wake.Set();
+    }
+    internal static Fault NativeFault(InvalidOperationException e) {
+        if(e.Message=="FOCUS") return Fault.Focus;
+        if(e.Message=="DESKTOP") return Fault.Desktop;
+        Fault fault;
+        return Enum.TryParse(e.Message,out fault) && fault!=Fault.None &&
+               fault.ToString()==e.Message?fault:Fault.Unavailable;
+    }
+    void CheckBoundSurface() {
+        var s=permit.surface;
+        try {
+            if(!guard && leafProcess.WaitOne(0)) {Halt(Fault.TARGET_CHANGED);return;}
+            long focused=permit.target.SurfaceFocus(s,guard);
+            if(focused==s.child_hwnd) this[FocusSeen]=1;
+            else if(!s.focus_only || this[FocusSeen]!=0 || focused!=s.initial_focus) Halt(Fault.Focus);
+            if(!guard && permit.op=="mouse" && this[Downs]>this[Ups]) {
+                Target.Point point;
+                if(!GetCursorPos(out point) || !permit.target.Hit(point,false,s)) Halt(Fault.OCCLUDED);
+            }
+        } catch(InvalidOperationException e) {Halt(NativeFault(e));}
     }
     internal bool Check() {
         if (Halted) return false;
@@ -349,6 +377,7 @@ internal unsafe class Ledger : IDisposable {
                !(foreground==permit.previous.Handle && permit.previous.ActivationReady() ||
                  this[Activating]!=0 && foreground==permit.target.Handle)) Halt(Fault.Focus);
         }
+        else if (permit.surface!=null) CheckBoundSurface();
         else if (!permit.target.Ready(permit.op=="fill_credential" && Vault.Web(permit.expected_target)?"browser_password":permit.op)) Halt(Fault.Focus);
         return !Halted;
     }
@@ -413,7 +442,7 @@ internal unsafe class Ledger : IDisposable {
     }
     internal bool CheckHit(Target.Point point,bool cursor,HitPhase phase) {
         if(!Check()) return false;
-        if(permit.target.Hit(point,cursor)) return true;
+        if(permit.target.Hit(point,cursor,permit.surface)) return true;
         if(!Check()) return false;
         Target.Point probe=point;
         if(cursor) {
@@ -474,7 +503,8 @@ internal unsafe class Ledger : IDisposable {
         return new INPUT{type=1,vk=scan==0?(ushort)vk:(ushort)0,scan=scan,
             flags=(uint)this[slot+2] | (up?2U:0U),tag=new IntPtr(this[Tag])};
     }
-    internal bool Press(int vk,int scan=0,bool extended=false) {
+    internal bool Press(int vk,int scan=0,bool extended=false,Target.Point? at=null) {
+        At(Stage.down);
         if(!Check() || !Enter(3)) return false;
         try {
             int index=(int)this[Count],slot=Stack+4*index;
@@ -490,14 +520,19 @@ internal unsafe class Ledger : IDisposable {
             long n=this[Ask]+1;
             this[Ask]=n;
             wake.Set();
-            if(WaitHandle.WaitAny(approval,ApprovalTimeoutMs)!=2 || this[Ack]!=n ||
-               !Check() || this[Users+vk]!=0 || Conflict()) return false;
+            if(WaitHandle.WaitAny(approval,ApprovalTimeoutMs)!=2 || this[Ack]!=n) {
+                Halt(Fault.Unavailable);return false;
+            }
+            if(!Check()) return false;
+            if(this[Users+vk]!=0 || Conflict()) {Halt(Fault.Occupied);return false;}
+            if(at.HasValue && !CheckHit(at.Value,true,HitPhase.PrePressStart)) return false;
             var e=SplitEvent(slot,false);
             this[InFlight]=1;
             if(Halted || SendInput(1,new[]{e},40)!=1) return false;
             if(permit.op=="key_hold") this[Expires]=Wire.Now+Wire.Ms(permit.duration_ms+10);
             this[slot+3]=ACTIVE_DOWN;
             this[Downs]++; this[Sent]++;
+            At(Stage.hold);
             return true;
         } finally {this[InFlight]=0;writer.ReleaseMutex();}
     }
@@ -516,7 +551,7 @@ internal unsafe class Ledger : IDisposable {
                     continue;
                 }
                 this[LastUp]=Wire.Now;
-                this[Ups]++; this[Sent]++;
+                this[Ups]++; this[Sent]++; this[Releases]++;
             }
             this[slot+3]=RELEASED;
         }
@@ -526,6 +561,7 @@ internal unsafe class Ledger : IDisposable {
 
     // Unicode packets use one SendInput for both halves of a surrogate pair.
     internal bool Down(int offset,int units) {
+        At(Stage.down);
         if(!Check() || !Enter(4)) return false;
         try {
             if (this[State]!=RELEASED || Occupied()) {Halt(Fault.Occupied);return false;}
@@ -563,8 +599,9 @@ internal unsafe class Ledger : IDisposable {
                 if(sent%2==0) Released();
             } else this[State]=RELEASED;
             this[InFlight]=0;
-            if(sent!=batch.Length) {Halt(Fault.SendFailed);return false;}
             this[Sent]+=sent;
+            if(sent!=batch.Length) {Halt(Fault.SendFailed);return false;}
+            At(Stage.hold);
             return true;
         } finally {writer.ReleaseMutex();}
     }
@@ -628,7 +665,9 @@ internal unsafe class Ledger : IDisposable {
                 bool down=GetAsyncKeyState(permit.pulse?135:231)<0;
                 if (this[UserOwned]!=0 || (this[State]==INTENDED_DOWN && (!down || this[InFlight]==0)))
                     this[State]=RELEASED;
-                else if (SendInput(1,new[]{Event(true)},40)==1) Released();
+                else if (SendInput(1,new[]{Event(true)},40)==1) {
+                    Released();this[Sent]++;this[Releases]++;
+                }
                 else {this[ReleaseError]=(uint)Marshal.GetLastWin32Error() | 0x100000000L; Halt(Fault.SendFailed); return false;}
             }
             this[InFlight]=0;
@@ -639,6 +678,7 @@ internal unsafe class Ledger : IDisposable {
     // Publishing InputPid lets Watchdog attach and arm. Until then the
     // readiness, stop and deadline checks run without a heartbeat lease.
     internal bool ArmWriter(int pid) {
+        At(Stage.arm);
         if(!Check()) return false;
         if(Occupied()) {Halt(Fault.Occupied);return false;}
         Beat(InputBeat);
@@ -660,6 +700,8 @@ internal unsafe class Ledger : IDisposable {
             {"in_flight_cleared",this[InFlight]==0},
             {"held_keys_empty",this[Count]==0 && this[State]==0},
             {"verified",Clear},
+            {"stage",((Stage)this[Halted?FirstPhase:PhaseSlot]).ToString()},
+            {"release",this[Releases]},
             {"sent",this[Sent]},
             {"downs",this[Downs]},
             {"ups",this[Ups]},

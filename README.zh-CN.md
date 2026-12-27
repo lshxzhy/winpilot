@@ -31,7 +31,7 @@ WinPilot 从底层围绕**结构化优先读取、批量单轮执行、原生快
 - **精准多区域截帧 + 自动 `region_delta`** —— 遇到图表、画布或复杂自定义界面确实需要看画面时，只需裁剪 1–8 个关注区域；配合 `verify_after="frame"` 直接在操作回执里返回 `region_delta.changed_indices`，零额外抓帧就能精准知道哪一块真变了。
 - **30 秒装完，零 Visual Studio** —— 直接调用 Windows 自带 `.NET Framework 4.x` `csc.exe`，约 3 秒从纯 C# 源码编出 3 个轻量原生助手，无需装十几个 GB 的开发套件，也不分发来路不明的预编译 `.exe`。
 
-| 维度 | 纯截图类电脑操作工具（通用 / 内置 CUA） | 纯浏览器多工具 MCP（30+ 工具） | WinPilot v0.1 |
+| 维度 | 纯截图类电脑操作工具（通用 / 内置 CUA） | 纯浏览器多工具 MCP（30+ 工具） | WinPilot v0.2 |
 | :--- | :--- | :--- | :--- |
 | **每轮工具 Schema 开销** | 视觉/坐标动作 | 每轮注入 30–50 个工具定义 | **仅 5 个工具**（`session`/`observe`/`extract`/`act`/`stop`） |
 | **主要观测负载** | 每步整屏高分辨率截图 | 冗长全量 DOM / 无障碍树 | **过滤 UIA JSON、紧凑表格/DOM JSON 或 1–8 个精准裁剪区** |
@@ -114,6 +114,17 @@ WinPilot 从底层围绕**结构化优先读取、批量单轮执行、原生快
 ```
 
 *（例如右边区域 `1` 的计时器在跳动，不会被误判成左边区域 `0` 的列表已翻页。）*
+
+---
+
+## v0.2 新特性
+
+- **跨进程嵌入子画布统一命中（`surface_ref`）** —— 自动识别跨进程嵌入子窗/画布并签发代次绑定的 `surface_ref` 令牌，支持统一命中校验、焦点检查与精确阶段回执。
+- **显式焦点仲裁（`focus_policy`）** —— 窗口动作支持 `auto_when_idle`（默认）、`keep_background`、`require_focused` 三种策略，后台观测不抢焦点，前台干扰可控。
+- **单一权威 Set 1 键表与命名 `key_hold`** —— Schema 与原生输入层共享同一份 IBM Set 1 键表；`key_hold` 既支持规范键名（按目标窗口键盘布局实时解析），也支持原始 `scancode` + `extended`（二选一互斥）。
+- **普通窗口与 `#32770` 文件框 `sequence` 分离** —— 已确认的普通窗口可在单轮 `sequence` 中使用扩展编辑快捷键（`Ctrl+Z/Y/C/V/X`、`Backspace`、`Delete`、`Tab`、`Shift+Tab`、`Escape`、方向/翻页键），同时保持系统文件框严格受控。
+- **高精度 `frame_physical` 坐标映射与严格三态新鲜度** —— 帧观测输出 `coord_meta`（支持预览像素中心点反算物理坐标），并严格校验三态 `content_changed`（`true` / `false` / `"unknown"`）。
+- **运行时版本溯源（`meta`）** —— 所有响应统一附带 `meta.service_build`、`meta.contract_version` 与 `meta.native_build_id`，同时完整 `tools/list` stdio 载荷严格控制在 `13.5 KB` 以内。
 
 ---
 

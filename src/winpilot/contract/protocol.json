@@ -181,6 +181,69 @@
     "confirmed",
     "dispatched"
   ],
+  "window_keyboard": {
+    "keymap": "winpilot.contract.keymap.KEYMAP",
+    "hotkey": "1..8 ordered window keys, unique by VK after alias normalization. Web press has its own vocabulary.",
+    "key_hold": {
+      "required": ["duration_ms"],
+      "one_of": [["key"], ["scancode", "extended"]],
+      "duration_ms": [1, 5000],
+      "scancode": [1, 127],
+      "prefix": "IBM Set 1: extended=false means none, true means E0. E1/multi-byte makes cannot be held.",
+      "intent": "Keep canonical key names until dispatch. Check target layout before resolving; never reinterpret raw scan codes."
+    },
+    "sequence": {
+      "verified_edit": [["Ctrl", "A"], ["Home"], ["End"], ["Left"], ["Right"], ["Enter"]],
+      "ordinary_extra": [
+        ["Ctrl", "Z"], ["Ctrl", "Y"], ["Ctrl", "C"], ["Ctrl", "V"], ["Ctrl", "X"],
+        ["Backspace"], ["Delete"], ["Tab"], ["Shift", "Tab"], ["Escape"],
+        ["Up"], ["Down"], ["PageUp"], ["PageDown"]
+      ],
+      "policy": "Only a confirmed ordinary window can use ordinary_extra. Enter must be last. Until target separation, use verified_edit and require uia_set_value immediately before Enter. Never replay an uncertain undo."
+    }
+  },
+  "wave7": {
+    "freshness": {
+      "target_epoch": "opaque binding id",
+      "geometry_rev": 0,
+      "frame_id": 0,
+      "captured_t0_ms": "monotonic capture start",
+      "content_changed": [true, false, "unknown"],
+      "target_region_hash": null,
+      "max_age_ms": 30000
+    },
+    "act_view": "By default pass only sid + rev + expect (the actual result_ref from that view), plus a unique op_id, steps and action parameters. Omit derived freshness fields. Explicit content_changed must exactly match: JSON true, false or the string unknown. No numbers or stringified booleans. A diagnostic expected=null means the stored value was not supplied to the reporting layer, not the state unknown.",
+    "act_example": {
+      "sid": "session-1",
+      "rev": 2,
+      "expect": "view-token-2",
+      "op_id": "click-unique-1",
+      "steps": ["mouse"],
+      "action": "click",
+      "coord_space": "client_physical",
+      "x": 33,
+      "y": 49
+    },
+    "region_space": "frame_physical",
+    "coordinates": "Window region(s): [left,top,width,height] in unscaled frame pixels, half-open, nonnegative indices, at most 262144 pixels each. Output only: data.coord_meta for a single preview; for regions use data.coord_meta[i] in observation.regions order. The absolute screen origin may be negative. Reject stale geometry_rev. For integer 0 <= u < preview_w, frame_x = left + floor((u+0.5)*width/preview_w); likewise y. Add frame_origin_screen for screen or subtract client_offset_in_frame for client_physical. Do not rescale by DPI.",
+    "coord_meta": {
+      "region_space": "frame_physical",
+      "frame_origin_screen": [-24, 8],
+      "client_offset_in_frame": [8, 32],
+      "raw_frame_size": [192, 136],
+      "crop_rect": [40, 80, 20, 10],
+      "preview_size": [10, 5],
+      "dpi": 120,
+      "geometry_rev": 1
+    },
+    "preview_example": {
+      "preview_point": [0, 0],
+      "frame_point": [41, 81],
+      "screen_point": [17, 89],
+      "client_point": [33, 49]
+    },
+    "TARGET_OUTSIDE_REGION": "data: region_space, input_coord_space, input_point, mapped_frame_point, allowed_rects, failed_endpoint (point, start or end), geometry_rev. Reobserve; never clamp to the nearest crop."
+  },
   "version": "1.0.0",
   "freshness": {
     "max_age_ms": 30000
